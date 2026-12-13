@@ -273,5 +273,5 @@ export async function alignScoreToAudio(score, audioBuffer, onProgress = () => {
   }
   delete T.t0;
   const timings = { ...T, passes: pass, scoreFrames: S.n, audioFrames: m, dtwCells: STATS.cells, fullMatrixCells: S.n * m, pauses: gaps.length };
-  return { events, path, timings, audioStart: startF / FPS, audioEnd: (last + 1) / FPS, musicEnd, pauses: gaps.map(([a, b]) => [a / FPS, b / FPS]) };
+  return { events, path, timings, audioStart: startF / FPS, audioEnd: (last + 1) / FPS, musicEnd, pauses: gaps.map(([a, b]) => [a / FPS, b / FPS]), chroma: A.chroma };
 }

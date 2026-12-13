@@ -85,6 +85,14 @@ The aligner needs the notes. In order of preference:
   scan: rotated, blurred, noisy JPEG), 79–100% of measures were aligned within 0.25 s from the scan alone. Expect
   more misplaced markers than with MusicXML: fix them in the timeline, or use one of the options below for
   difficult scores (orchestral scores, handwriting, very dense textures).
+  Key signatures are checked twice. On the page, a line whose key differs from the lines around it, or from the
+  other staves of a piano system, is taken as misread. After the first alignment, each run of lines is checked
+  against the recording: a short run read differently from its neighbours takes their key when that sounds better,
+  and any run takes another key when that sounds clearly better; the alignment is then run again.
+  The page view labels each staff with its clef and key (blue: read from the page, purple ♪: corrected from the audio,
+  orange ✎: set by hand). Click a label to set the clef or key yourself, for one line or for all following ones, then
+  auto-align again. Clefs are not checked against the audio: a wrong clef moves notes by a third, which often still
+  fits the harmony, so it cannot be told apart reliably. Check them on the page.
 * Otherwise, one of the options below.
 * **Existing MusicXML/MIDI** of the same edition (MuseScore, IMSLP, OpenScore, publisher files). If it comes from a
   different edition, the system breaks won't match. Auto-align still works if the measure counts match, so fix barlines by hand.
@@ -113,6 +121,7 @@ It is optional: Barline reads notes from PDFs and scans itself, and full OMR onl
 | `js/layout.js` | PDF/image loading (pdf.js), staff-line → staff → system → barline detection, fitting measures to MusicXML |
 | `js/pdfnotes.js` | reads notes from the music-font glyphs of notation-software PDFs |
 | `js/bitmapnotes.js` | reads notes from scanned pages (staff-line removal, noteheads, clefs, keys, accidentals, repeats) |
+| `js/scancheck.js` | checks key signatures read from a scan against the recording (chroma per aligned measure) |
 | `js/musicxml.js` | MusicXML / .mxl / MIDI parsing, repeat + volta + D.C./D.S. unfolding, tempo map |
 | `js/audio.js` | decoding, waveform, chroma and decaying onset features (audio and score side) |
 | `js/align.js` | multiscale DTW with a tempo-steadiness penalty, measure-time extraction |

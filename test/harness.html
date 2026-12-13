@@ -103,12 +103,33 @@ window.runScanScore = async (urls, refUrl) => {
 };
 window.runAlignScan = async (urls, audioUrl) => {
   const { pages, L } = await scanLayout(urls);
-  const score = scoreFromBitmap(pages, L.systems, L.measures);
+  const { bitmapSymbols, withStaffFixes } = await import('../js/bitmapnotes.js');
+  const { checkScanWithAudio } = await import('../js/scancheck.js');
+  let items = bitmapSymbols(pages, L.systems);
+  const orig = new Map(items.filter(i => i.hdr).map(i => [i.si + ':' + i.staff + ':' + i.kind, i.a]));
+  // INJECT: misread clefs (every 4th line, last staff) and keys (+2 on lines 3-8), to test the audio check
+  if (window.INJECT) items = items.map(i => !i.hdr ? i : i.kind === 'clef' && i.si % 4 === 1 && i.staff === L.systems[i.si].staves.length - 1 ? { ...i, a: i.a === 'G' ? 'F' : 'G' } : i.kind === 'key' && i.si >= 3 && i.si <= 8 ? { ...i, a: Math.max(-7, Math.min(7, i.a + 2)) } : i);
+  let score = scoreFromBitmap(pages, L.systems, L.measures, items);
   if (!score) throw new Error('no notes found');
   const ab = await (await fetch(audioUrl)).arrayBuffer();
   const audio = await new AudioContext().decodeAudioData(ab);
   const t0 = performance.now();
-  const res = await alignScoreToAudio(score, audio, () => {});
+  let res = await alignScoreToAudio(score, audio, () => {});
+  let check = null;
+  if (!window.NOCHECK) {
+    const t1 = performance.now();
+    const chk = checkScanWithAudio(pages, L.systems, L.measures, items, res.events.filter(e => e.measure < L.measures.length), res.chroma);
+    for (const c of chk.keys) L.systems[c.si].staves[c.staff].keyAuto = c.key;
+    for (const c of chk.clefs) L.systems[c.si].staves[c.staff].clefAuto = c.clef;
+    const ok = c => orig.get(c.si + ':' + c.staff + ':' + (c.clef ? 'clef' : 'key')) === (c.clef || c.key);
+    check = { ms: Math.round(performance.now() - t1), keys: chk.keys.length, keysToRead: chk.keys.filter(ok).length, clefs: chk.clefs.length, clefsToRead: chk.clefs.filter(ok).length,
+      list: [...chk.keys, ...chk.clefs].map(c => `${c.si}:${c.staff}:${c.clef || c.key}(${orig.get(c.si + ':' + c.staff + ':' + (c.clef ? 'clef' : 'key'))})`).join(' ') };
+    if (chk.keys.length || chk.clefs.length) {
+      score = scoreFromBitmap(pages, L.systems, L.measures, withStaffFixes(items, L.systems));
+      res = await alignScoreToAudio(score, audio, () => {});
+    }
+  }
+  console.error('check', JSON.stringify(check));
   return { timings: res.timings, events: res.events, ms: performance.now() - t0, notes: score.notes.length, nMeasures: score.measures.length, playOrder: score.playOrder, numbers: score.measures.map(m => m.number) };
 };
 // debug picture of one system: cleaned ink in grey, found symbols in colour

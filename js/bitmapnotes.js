@@ -44,7 +44,62 @@ export function bitmapSymbols(pages, systems) {
   const med = i => { const v = small.map(x => x[i]).sort((a, b) => a - b); return v.length ? v[v.length >> 1] : 0; };
   const size = { w: med(0) || 0.6, h: med(1) || 0.45 };
   for (const c of ctxs) for (const it of systemSymbols(c, size)) items.push({ ...it, si: c.si });
+  voteKeys(items, systems);
   return items;
+}
+
+// The key signature is printed again at the start of every line and changes rarely. A line whose key differs
+// from the lines before and after it (which agree) was misread. At the first and last line, the other staves of
+// the same system decide. Per staff index, so transposing instruments keep their own key.
+function voteKeys(items, systems) {
+  const hdr = new Map(); // `${si}:${k}` -> key item
+  for (const it of items) if (it.kind === 'key' && it.hdr) hdr.set(it.si + ':' + it.staff, it);
+  // piano, organ, voice and piano: the staves of a system share the key. Accidentals are missed (merged, faint)
+  // far more often than invented, so where they disagree on the number of sharps or flats, the larger one counts.
+  systems.forEach((s, si) => {
+    if (s.staves.length < 2 || s.staves.length > 3) return;
+    const ks = s.staves.map((_, k) => hdr.get(si + ':' + k)).filter(Boolean);
+    if (ks.length < 2 || !(ks.every(x => x.a > 0) || ks.every(x => x.a < 0))) return;
+    const most = ks.reduce((b, x) => (Math.abs(x.a) > Math.abs(b.a) ? x : b)).a;
+    for (const x of ks) x.a = most;
+  });
+  const nSt = Math.max(0, ...systems.map(s => s.staves.length));
+  for (let k = 0; k < nSt; k++) {
+    const seq = systems.map((s, si) => hdr.get(si + ':' + k)).filter(Boolean);
+    const was = seq.map(it => it.a);
+    for (let i = 0; i < seq.length; i++) {
+      const prev = was[i - 1], next = was[i + 1];
+      if (prev !== undefined && next !== undefined) { if (was[i] !== prev && prev === next) seq[i].a = prev; continue; }
+      const nb = prev ?? next, nb2 = i === 0 ? was[2] : was[i - 2];
+      if (nb === undefined || was[i] === nb || nb2 !== nb) continue;
+      // first or last line: its other staves read the neighbours' key too
+      const others = systems[seq[i].si].staves.map((_, j) => j === k ? null : hdr.get(seq[i].si + ':' + j)).filter(Boolean);
+      const twin = (seq[i - 1] || seq[i + 1]).si, same = others.filter(o => { const n = hdr.get(twin + ':' + o.staff); return n && n.a === o.a; });
+      if (others.length && same.length === others.length) seq[i].a = nb;
+    }
+  }
+}
+
+// The clef and key signature of each staff as used for the notes: set by hand (staff.clef / staff.key), else
+// corrected from the audio (staff.clefAuto / staff.keyAuto), else as read from the image. Returns new items.
+// Clefs: 'G', 'F', 'C' (alto, C on the middle line) or 'C4' (tenor).
+export function withStaffFixes(items, systems) {
+  return items.map(it => {
+    if (!it.hdr) return it;
+    const st = systems[it.si] && systems[it.si].staves[it.staff];
+    if (!st) return it;
+    if (it.kind === 'key') { const v = st.key ?? st.keyAuto; return v == null ? it : { ...it, a: v }; }
+    const v = st.clef ?? st.clefAuto; if (v == null) return it;
+    const sp = (st.bottom - st.top) / 4;
+    return { ...it, a: v === 'C4' ? 'C' : v, y: v === 'C4' ? st.top + sp : (st.top + st.bottom) / 2 };
+  });
+}
+
+// what was read from the image for each staff: Map `${si}:${k}` -> { clef, key }
+export function headerOf(items) {
+  const m = new Map();
+  for (const it of items) if (it.hdr) { const k = it.si + ':' + it.staff, o = m.get(k) || {}; o[it.kind] = it.a; m.set(k, o); }
+  return m;
 }
 
 // ---------------------------------------------------------------- one system
@@ -94,8 +149,8 @@ function systemPrepare(img, sys, X0, Y0, X1, Y1) {
   // 2. clef and key signature at the start of every staff; heads are looked for after them
   const starts = sys.staves.map((st, k) => {
     const h = staffHeader(M, W, H, st, sys, X0, Y0, at);
-    out.push({ kind: 'clef', staff: k, a: h.clef, b: 0, x: X0 + h.clefX, y: (st.top + st.bottom) / 2 });
-    out.push({ kind: 'key', staff: k, a: h.key, x: X0 + h.clefX + 1, y: (st.top + st.bottom) / 2 });
+    out.push({ kind: 'clef', staff: k, a: h.clef, b: 0, x: X0 + h.clefX, y: (st.top + st.bottom) / 2, hdr: true });
+    out.push({ kind: 'key', staff: k, a: h.key, x: X0 + h.clefX + 1, y: (st.top + st.bottom) / 2, hdr: true });
     return h.end;
   });
 
