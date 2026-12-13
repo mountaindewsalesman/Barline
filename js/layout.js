@@ -481,12 +481,39 @@ export function analyzePage(canvas, opts = {}) {
     // likewise a barline followed only by a courtesy key or time signature at the end of the system
     // (kept short, in case the music font's rests are not known)
     if (merged.length && opts.heads && opts.heads.length && x1 - merged[merged.length - 1] < space * 8 && !noteIn(merged[merged.length - 1], x1)) merged.pop();
+    // where the music starts, after the clef, key and time signature (the cursor starts there)
+    const firstEnd = merged.length ? merged[0] : x1;
+    let musicX = null;
+    const own = ownHeads[si].filter(hd => hd.x > xStart + space && hd.x < firstEnd);
+    if (own.length) musicX = Math.min(...own.map(hd => hd.x)) - space * 0.5;
+    else {
+      // image only: the first gap of a staff space or more, across all staves, after the clef
+      const lt = Math.max(1, Math.round(space * 0.15));
+      const ink = x => sts.some(st => {
+        for (let y = Math.round(st.top) - lt; y <= Math.round(st.bottom) + lt; y++)
+          if (y >= 0 && y < h && B(x, y) && !st.lines.some(ly => Math.abs(y - ly) <= lt)) return true;
+        return false;
+      });
+      let seen = 0, gap = 0;
+      for (let x = Math.round(xStart + space * 0.5); x < Math.min(firstEnd, xStart + space * 14); x++) {
+        if (ink(x)) { if (gap >= space * 0.9 && seen >= space * 1.5) { musicX = x - space * 0.5; break; } seen++; gap = 0; } else gap++;
+      }
+    }
+    if (musicX !== null && (musicX - x0 > (firstEnd - x0) * 0.6 || musicX <= x0)) musicX = null;
     return {
       x0, x1, y0, y1,
       staves: sts.map(s => ({ top: s.top, bottom: s.bottom })),
       barlines: merged.map(Math.round),
+      musicX: musicX === null ? null : Math.round(musicX),
     };
   });
+  // systems without a clear gap after the key signature: use the width found on the page's other
+  // systems (the clef and key signature are usually the same on every line)
+  const leads = result.filter(r => r.musicX != null).map(r => r.musicX - r.x0);
+  if (leads.length) {
+    const lead = median(leads);
+    for (const r of result) if (r.musicX == null && r.x0 + lead < (r.barlines[0] ?? r.x1) - space) r.musicX = Math.round(r.x0 + lead);
+  }
   return { staffSpace: space, systems: result };
 }
 
@@ -580,7 +607,7 @@ export function buildLayout(pages, analyses) {
   const systems = [], measures = [];
   analyses.forEach((an, pi) => {
     for (const s of an.systems) {
-      systems.push({ page: pi, x0: s.x0, y0: s.y0, x1: s.x1, y1: s.y1, staves: s.staves, space: an.staffSpace });
+      systems.push({ page: pi, x0: s.x0, y0: s.y0, x1: s.x1, y1: s.y1, staves: s.staves, space: an.staffSpace, musicX: s.musicX ?? null });
       const si = systems.length - 1;
       const bounds = [s.x0, ...s.barlines, s.x1];
       for (let k = 0; k + 1 < bounds.length; k++) measures.push({ system: si, x0: bounds[k], x1: bounds[k + 1] });

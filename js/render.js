@@ -89,6 +89,12 @@ const ease = x => x < 0 ? 0 : x > 1 ? 1 : x * x * (3 - 2 * x);
 
 // ---------------------------------------------------------------- renderer
 
+// x where the music of a measure starts: after the clef, key and time signature in the first
+// measure of a system (system.musicX, from layout analysis), else at its left barline
+export function musicStart(sys, m) {
+  return sys && sys.musicX != null && Math.abs(m.x0 - sys.x0) < 2 && sys.musicX > m.x0 && sys.musicX < m.x1 ? sys.musicX : m.x0;
+}
+
 export class Renderer {
   constructor(project) { this.project = project; this.invalidate(); }
 
@@ -141,7 +147,7 @@ export class Renderer {
       ctx.fillRect(X(m.x0), Y(sys.y0 - sp * 1.5), (m.x1 - m.x0) * scale, (sys.y1 - sys.y0 + sp * 3) * scale);
     }
     if (S.cursor === 'bar' || S.cursor === 'both') {
-      const x = X(m.x0 + (m.x1 - m.x0) * pos.frac);
+      const a = musicStart(sys, m), x = X(a + (m.x1 - a) * pos.frac);
       ctx.fillStyle = S.cursorColor;
       ctx.fillRect(x - S.cursorWidth / 2, Y(sys.y0 - sp * 2), S.cursorWidth, (sys.y1 - sys.y0 + sp * 4) * scale);
     }
@@ -199,7 +205,9 @@ export class Renderer {
     const { strip, crops } = this._cache;
     const pos = scorePosition(P, t);
     const seg = strip.segs.find(s => s.k === pos.k) || strip.segs[0];
-    const cursorX = seg.x + seg.w * pos.frac;
+    // the first measure of a line also holds the clef and key signature: start the cursor after them
+    const sm = P.measures[seg.measure], lead = sm ? (musicStart(P.systems[sm.system], sm) - sm.x0) / Math.max(1, sm.x1 - sm.x0) : 0;
+    const cursorX = seg.x + seg.w * (lead + (1 - lead) * pos.frac);
     const off = S.width * S.playhead - cursorX;
     const cy = S.height / 2;
     for (const g of strip.segs) {

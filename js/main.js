@@ -3,7 +3,7 @@ import { scoreFromPdfGlyphs, noteheadBoxes } from './pdfnotes.js';
 import { loadMusicXMLFile, parseMIDI } from './musicxml.js';
 import { decodeAudioFile, waveformPeaks } from './audio.js';
 import { alignScoreToAudio } from './align.js';
-import { Renderer, DEFAULT_SETTINGS, scorePosition, eventIndexAt, computeVisits, autoLines } from './render.js';
+import { Renderer, DEFAULT_SETTINGS, scorePosition, eventIndexAt, computeVisits, autoLines, musicStart } from './render.js';
 import { exportVideo, chooseFormat } from './export.js';
 
 const $ = id => document.getElementById(id);
@@ -305,7 +305,7 @@ function drawPage() {
   if (pos) {
     const m = project.measures[pos.measure], s = m && project.systems[m.system];
     if (s && s.page === curPage) {
-      const x = m.x0 + (m.x1 - m.x0) * pos.frac;
+      const a = musicStart(s, m), x = a + (m.x1 - a) * pos.frac;
       pctx.fillStyle = S.cursorColor; pctx.fillRect(x - 1.5 * lw, s.y0 - 10 * lw, 3 * lw, s.y1 - s.y0 + 20 * lw);
     }
   }
