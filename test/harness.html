@@ -4,6 +4,7 @@ import { loadMusicXMLFile, parseMIDI } from '../js/musicxml.js';
 import { alignScoreToAudio } from '../js/align.js';
 import { loadScoreFiles, analyzePage, buildLayout } from '../js/layout.js';
 import { scoreFromPdfGlyphs, noteheadBoxes } from '../js/pdfnotes.js';
+import { scoreFromBitmap, scanHeadBoxes } from '../js/bitmapnotes.js';
 async function fileFrom(url) { const r = await fetch(url); if (!r.ok) throw new Error(url + ' ' + r.status); return new File([await r.blob()], url.split('/').pop()); }
 window.__sfdbg = { fileFrom, loadScoreFiles, analyzePage };
 window.runAlign = async (scoreUrl, audioUrl) => {
@@ -54,6 +55,86 @@ window.runPdfScore = async (pdfUrl, refUrl) => {
   window.__pdfScore = score;
   return out;
 };
+// Scanned pages (image files, or a PDF read as images): notes found in the bitmap; compared like runPdfScore
+window.compareScores = async (score, refUrl) => {
+  const out = {};
+  const ref = await loadMusicXMLFile(await fileFrom(refUrl));
+  out.refMeasures = ref.measures.length; out.refNotes = ref.notes.length;
+  // measures of the two scores matched in order (DP, measures may be skipped on either side), so a missed
+  // or extra barline does not spoil the comparison; tp = pitches matched within matched measures
+  const per = (sc, i) => sc.notes.filter(n => !n.tied && n.onsetQ >= sc.measures[i].startQ - 1e-6 && n.onsetQ < sc.measures[i].startQ + sc.measures[i].durQ - 1e-6).map(n => n.pitch);
+  const A = score.measures.map((_, i) => per(score, i)), B = ref.measures.map((_, i) => per(ref, i));
+  const overlap = (a, b, key) => { const cnt = new Map(); b.forEach(p => cnt.set(key(p), (cnt.get(key(p)) || 0) + 1)); let t = 0; for (const p of a) if (cnt.get(key(p)) > 0) { t++; cnt.set(key(p), cnt.get(key(p)) - 1); } return t; };
+  const n = A.length, m = B.length, D = Array.from({ length: n + 1 }, () => new Float64Array(m + 1)), C = Array.from({ length: n + 1 }, () => new Int8Array(m + 1));
+  for (let i = 1; i <= n; i++) for (let j = 1; j <= m; j++) {
+    const d = D[i - 1][j - 1] + overlap(A[i - 1], B[j - 1], p => p);
+    if (d >= D[i - 1][j] && d >= D[i][j - 1]) { D[i][j] = d; C[i][j] = 0; } else if (D[i - 1][j] >= D[i][j - 1]) { D[i][j] = D[i - 1][j]; C[i][j] = 1; } else { D[i][j] = D[i][j - 1]; C[i][j] = 2; }
+  }
+  let tp = 0, pcTp = 0, matched = 0;
+  const worst = [];
+  const diff = (a, b) => { const cnt = new Map(); b.forEach(p => cnt.set(p, (cnt.get(p) || 0) + 1)); const extra = []; for (const p of a) if (cnt.get(p) > 0) cnt.set(p, cnt.get(p) - 1); else extra.push(p); const missing = []; for (const [p, c] of cnt) for (let k = 0; k < c; k++) missing.push(p); return { extra, missing }; };
+  for (let i = n, j = m; i > 0 && j > 0;) { if (C[i][j] === 0) { const d = diff(A[i - 1], B[j - 1]); if (d.extra.length + d.missing.length) worst.push({ m: i - 1, ref: j - 1, ...d }); tp += overlap(A[i - 1], B[j - 1], p => p); pcTp += overlap(A[i - 1], B[j - 1], p => p % 12); matched++; i--; j--; } else if (C[i][j] === 1) i--; else j--; }
+  const nPdf = A.reduce((a, x) => a + x.length, 0), nRef = B.reduce((a, x) => a + x.length, 0);
+  Object.assign(out, { matchedMeasures: matched, nPdf, nRef, precision: tp / nPdf, recall: tp / nRef, pcPrecision: pcTp / nPdf });
+  if (window.DETAIL) { const sh = []; let last = null; for (const w of worst.slice().sort((a, b) => a.m - b.m)) { if (last !== null && w.ref - w.m !== last) sh.push([w.m, w.ref, window.__measSys ? window.__measSys[w.m] : null]); last = w.ref - w.m; } out.shifts = sh; }
+  if (window.DETAIL) out.worst = worst.sort((a, b) => b.extra.length + b.missing.length - a.extra.length - a.missing.length).slice(0, 25).map(w => ({ ...w, system: window.__measSys ? window.__measSys[w.m] : null }));
+  return out;
+};
+async function scanLayout(urls) {
+  const pages = await loadScoreFiles(await Promise.all(urls.map(fileFrom)));
+  for (const p of pages) { p.glyphs = []; p.segs = []; } // as a scan: image only
+  let L = buildLayout(pages, pages.map(p => analyzePage(p.canvas, {})));
+  if (!window.ONEPASS) { // second pass with the noteheads found in the image
+    const boxes = scanHeadBoxes(pages, L.systems);
+    L = buildLayout(pages, pages.map((p, i) => analyzePage(p.canvas, { heads: boxes[i], approxHeads: true })));
+  }
+  return { pages, L };
+}
+window.runScanScore = async (urls, refUrl) => {
+  const { pages, L } = await scanLayout(urls);
+  if (window.DETAIL) console.error('perSystem', JSON.stringify(L.systems.map((s, i) => [s.page, L.measures.filter(m => m.system === i).length])));
+  const t0 = performance.now();
+  const score = scoreFromBitmap(pages, L.systems, L.measures);
+  const out = { ms: Math.round(performance.now() - t0), measures: L.measures.length, systems: L.systems.length, stats: score && score.stats, repeats: score && score.measures.filter(m => m.repeatStart || m.repeatEnd).map(m => m.index + (m.repeatStart ? 's' : '') + (m.repeatEnd ? 'e' : '')) };
+  window.__measSys = L.measures.map(m => m.system);
+  if (refUrl && score) Object.assign(out, await compareScores(score, refUrl));
+  window.__scan = { pages, L, score };
+  return out;
+};
+window.runAlignScan = async (urls, audioUrl) => {
+  const { pages, L } = await scanLayout(urls);
+  const score = scoreFromBitmap(pages, L.systems, L.measures);
+  if (!score) throw new Error('no notes found');
+  const ab = await (await fetch(audioUrl)).arrayBuffer();
+  const audio = await new AudioContext().decodeAudioData(ab);
+  const t0 = performance.now();
+  const res = await alignScoreToAudio(score, audio, () => {});
+  return { timings: res.timings, events: res.events, ms: performance.now() - t0, notes: score.notes.length, nMeasures: score.measures.length, playOrder: score.playOrder, numbers: score.measures.map(m => m.number) };
+};
+// debug picture of one system: cleaned ink in grey, found symbols in colour
+window.scanDebug = async (urls, si) => {
+  const { pages, L } = await scanLayout(urls);
+  let shot = null;
+  globalThis.SF_BMP_DEBUG = d => { if (d.sys === L.systems[si]) shot = d; };
+  const { bitmapSymbols } = await import('../js/bitmapnotes.js');
+  bitmapSymbols(pages, L.systems); globalThis.SF_BMP_DEBUG = null;
+  const c = document.createElement('canvas'); c.width = shot.W; c.height = shot.H; const g = c.getContext('2d');
+  const im = g.createImageData(shot.W, shot.H);
+  for (let i = 0; i < shot.M.length; i++) { const v = shot.M[i] ? 90 : 255; im.data[i * 4] = im.data[i * 4 + 1] = im.data[i * 4 + 2] = v; im.data[i * 4 + 3] = 255; }
+  g.putImageData(im, 0, 0);
+  const sp = L.systems[si].space;
+  for (const it of shot.items) {
+    const x = it.x - shot.X0, y = it.y - shot.Y0;
+    if (it.kind === 'head') { g.strokeStyle = it.a === 'black' ? '#e00' : it.a === 'half' ? '#08f' : '#0a0'; g.lineWidth = 2; g.beginPath(); g.ellipse(x, y, sp * 0.7, sp * 0.55, 0, 0, 7); g.stroke(); g.fillStyle = '#e00'; g.font = '11px sans-serif'; g.fillText(it.step, x - 4, y - sp * 0.7); }
+    else if (it.kind === 'rej') { g.fillStyle = '#f0f'; g.font = '10px sans-serif'; g.fillRect(x - 2, y - 2, 4, 4); g.fillText(it.why, x + 3, y + 12); }
+    else if (it.kind === 'acc') { g.fillStyle = '#c60'; g.font = 'bold 14px sans-serif'; g.fillText(it.a > 0 ? '#' : it.a < 0 ? 'b' : 'n', x, y); }
+    else if (it.kind === 'repeatDot') { g.fillStyle = '#f00'; g.font = 'bold 14px sans-serif'; g.fillText('R', x - 4, y - 8); }
+    else if (it.kind === 'clef' && it.mid) { g.fillStyle = '#0a8'; g.font = 'bold 22px sans-serif'; g.fillText(it.a, x, y); }
+    else { g.fillStyle = '#a0f'; g.font = 'bold 16px sans-serif'; g.fillText(it.kind === 'clef' ? it.a : 'key ' + it.a, Math.max(2, x - 30), y + (it.kind === 'clef' ? -10 : 10)); }
+  }
+  g.strokeStyle = '#f80'; for (const x of shot.starts) { g.beginPath(); g.moveTo(x - shot.X0, 0); g.lineTo(x - shot.X0, shot.H); g.stroke(); }
+  return { png: c.toDataURL('image/png'), lt: shot.lt, systems: L.systems.length, sp };
+};
 window.runAlignPdf = async (pdfUrl, audioUrl) => {
   const pages = await loadScoreFiles([await fileFrom(pdfUrl)]);
   const L = buildLayout(pages, pages.map(p => analyzePage(p.canvas, { heads: noteheadBoxes(p.glyphs), segs: p.segs })));
@@ -72,7 +153,7 @@ window.runLayout = async (urls) => {
   const pages = await loadScoreFiles(files);
   const an = pages.map(p => analyzePage(p.canvas, window.NOVEC ? {} : { heads: noteheadBoxes(p.glyphs), segs: p.segs }));
   const L = buildLayout(pages, an);
-  return { pages: pages.length, systems: L.systems.map(s => ({ page: s.page, staves: s.staves.length, x0: s.x0, x1: s.x1, y0: Math.round(s.y0), y1: Math.round(s.y1) })), measuresPerSystem: L.systems.map((_, i) => L.measures.filter(m => m.system === i).length) };
+  return { pages: pages.length, systems: L.systems.map(s => ({ page: s.page, staves: s.staves.length, x0: s.x0, x1: s.x1, y0: Math.round(s.y0), y1: Math.round(s.y1) })), measuresPerSystem: L.systems.map((_, i) => L.measures.filter(m => m.system === i).length), bars: L.systems.map((_, i) => L.measures.filter(m => m.system === i).map(m => Math.round(m.x0))) };
 };
 window.runLayoutTimed = async (urls) => {
   const files = await Promise.all(urls.map(fileFrom));

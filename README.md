@@ -76,8 +76,16 @@ The aligner needs the notes. In order of preference:
   scores (Bach to Liszt) it found the exact measure count on six and 93–99% of pitches correctly; alignment from the PDF
   alone is within 0.25 s for 88–100% of measures on those six. Sibelius PDFs (Helsinki/Opus fonts) are read too
   (tested on a Sibelius 2026 chamber score). If the PDF also contains the parts, remove those pages (*Remove page*) so that only
-  the score is followed. Scans and PDFs whose fonts can't be read need one of
-  the options below.
+  the score is followed.
+* **Nothing extra, for scans (rougher).** Pages without readable music fonts (scans, photos, page images) are read from
+  the image: staff lines are removed, then filled and hollow noteheads, clefs, key signatures, accidentals and repeat
+  signs are found, and each note is given its pitch and its position in the measure. Rhythm is only approximate
+  (onsets from the horizontal position), and 60–90% of pitches come out right, depending on how dense and clean the
+  page is. That is enough for alignment on most pieces. On six piano scores (rendered, then degraded like a 300 dpi
+  scan: rotated, blurred, noisy JPEG), 79–100% of measures were aligned within 0.25 s from the scan alone. Expect
+  more misplaced markers than with MusicXML: fix them in the timeline, or use one of the options below for
+  difficult scores (orchestral scores, handwriting, very dense textures).
+* Otherwise, one of the options below.
 * **Existing MusicXML/MIDI** of the same edition (MuseScore, IMSLP, OpenScore, publisher files). If it comes from a
   different edition, the system breaks won't match. Auto-align still works if the measure counts match, so fix barlines by hand.
 * **Optical music recognition with [Audiveris](https://github.com/Audiveris/audiveris)** (free, best open-source OMR;
@@ -96,7 +104,7 @@ The aligner needs the notes. In order of preference:
 All of the interactive work (page rendering via pdf.js, layout analysis, chroma/onset features, DTW, preview,
 H.264 encoding via WebCodecs) is fast enough in the browser. A 10-minute piece aligns in a few seconds, and 1080p
 exports run faster than real time. The only heavy step that can't run in the browser is full OMR (Audiveris, Java).
-It is optional and only needed when no MusicXML/MIDI exists. A desktop/Python version would add install friction for little gain.
+It is optional: Barline reads notes from PDFs and scans itself, and full OMR only helps on scores too hard for that. A desktop/Python version would add install friction for little gain.
 
 ## Layout of the code
 
@@ -104,6 +112,7 @@ It is optional and only needed when no MusicXML/MIDI exists. A desktop/Python ve
 |---|---|
 | `js/layout.js` | PDF/image loading (pdf.js), staff-line → staff → system → barline detection, fitting measures to MusicXML |
 | `js/pdfnotes.js` | reads notes from the music-font glyphs of notation-software PDFs |
+| `js/bitmapnotes.js` | reads notes from scanned pages (staff-line removal, noteheads, clefs, keys, accidentals, repeats) |
 | `js/musicxml.js` | MusicXML / .mxl / MIDI parsing, repeat + volta + D.C./D.S. unfolding, tempo map |
 | `js/audio.js` | decoding, waveform, chroma and decaying onset features (audio and score side) |
 | `js/align.js` | multiscale DTW with a tempo-steadiness penalty, measure-time extraction |

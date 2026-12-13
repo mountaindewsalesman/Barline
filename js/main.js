@@ -1,5 +1,6 @@
 import { loadScoreFiles, analyzePage, buildLayout, fitMeasuresToScore } from './layout.js';
 import { scoreFromPdfGlyphs, noteheadBoxes } from './pdfnotes.js';
+import { bitmapSymbols, scoreFromBitmap, scanHeadBoxes } from './bitmapnotes.js';
 import { loadMusicXMLFile, parseMIDI } from './musicxml.js';
 import { decodeAudioFile, waveformPeaks } from './audio.js';
 import { alignScoreToAudio } from './align.js';
@@ -48,7 +49,7 @@ function reindex() {
 function changed() {
   project.events.sort((a, b) => a.t - b.t);
   // notes read from the PDF follow the measures: rebuild them when barlines were added or removed
-  if (score && score.source === 'pdf' && score.measures.length !== project.measures.length) score = pdfScore() || score;
+  if (fromPages(score) && score.measures.length !== project.measures.length) score = pdfScore() || score;
   if (selEvent >= project.events.length) selEvent = -1;
   selSet = new Set([...selSet].filter(k => k < project.events.length));
   if (selEvent >= 0 && !selSet.size) selSet.add(selEvent);
@@ -61,7 +62,7 @@ function updateStats() {
   let txt = P.pages.length ? `${P.pages.length} page(s) · ${P.systems.length} systems · ${P.measures.length} measures` : 'No score loaded.';
   let warn = false;
   if (score) {
-    txt += `<br>${score.source === 'pdf' ? 'Notes read from the PDF' : `Symbolic score (${score.source})`}: ${score.measures.length} measures, ${score.notes.length} notes, ${score.playOrder.length} measures played with repeats`;
+    txt += `<br>${score.source === 'pdf' ? 'Notes read from the PDF' : score.source === 'scan' ? 'Notes read from the scanned pages' : `Symbolic score (${score.source})`}: ${score.measures.length} measures, ${score.notes.length} notes, ${score.playOrder.length} measures played with repeats`;
     if (P.measures.length && score.measures.length !== P.measures.length) { txt += `<br>⚠ measure counts differ: fix barlines or use “Fit measures to MusicXML”.`; warn = true; }
   }
   if (P.systems.length) txt += `<br>Video shows ${P.settings.mode === 'scroll' ? 'a scrolling strip' : (screenSummary(P) || 'lines as set (needs timing)')}.`;
@@ -121,13 +122,28 @@ async function detect() {
     await new Promise(r => setTimeout(r));
     analyses.push(analyzePage(project.pages[i].canvas, { stavesPerSystem: parseInt($('sStaves').value, 10), heads: noteheadBoxes(project.pages[i].glyphs), segs: project.pages[i].segs }));
   }
-  const { systems, measures } = buildLayout(project.pages, analyses);
+  let { systems, measures } = buildLayout(project.pages, analyses);
+  // scanned pages: find the noteheads in the image and analyse those pages again with them (empty measures at
+  // the ends of lines, where the music starts)
+  const scans = project.pages.map(p => !noteheadBoxes(p.glyphs).length);
+  if (scans.some(Boolean) && systems.length) {
+    status('Looking for notes in the scanned pages…');
+    await new Promise(r => setTimeout(r));
+    const boxes = scanHeadBoxes(project.pages, systems);
+    for (let i = 0; i < project.pages.length; i++) {
+      if (!scans[i] || !boxes[i].length) continue;
+      status(`Analysing page ${i + 1}/${project.pages.length} again with its notes…`);
+      await new Promise(r => setTimeout(r));
+      analyses[i] = analyzePage(project.pages[i].canvas, { stavesPerSystem: parseInt($('sStaves').value, 10), heads: boxes[i], approxHeads: true });
+    }
+    ({ systems, measures } = buildLayout(project.pages, analyses));
+  }
   project.systems = systems; project.measures = measures;
   project.events = project.events.filter(ev => ev.measure < measures.length);
   let msg = `Detected ${systems.length} systems and ${measures.length} measures. Check them on the page and fix if needed.`;
-  if (!score || score.source === 'pdf') {
+  if (!score || fromPages(score)) {
     const ps = pdfScore();
-    if (ps) { score = ps; msg += ` Read ${ps.notes.length} notes from the PDF's music font, enough for auto-align (load a MusicXML or MIDI to use that instead).`; }
+    if (ps) { score = ps; msg += ps.source === 'scan' ? ` Found ${ps.notes.length} notes in the scanned pages, enough for auto-align (load a MusicXML or MIDI to use that instead).` : ` Read ${ps.notes.length} notes from the PDF's music font, enough for auto-align (load a MusicXML or MIDI to use that instead).`; }
   }
   status(msg);
   changed();
@@ -146,19 +162,26 @@ $('bFit').onclick = () => {
 // ------------------------------------------------------------------ timing
 // The score used for alignment: a loaded MusicXML/MIDI, or else the notes read from the PDF's music font
 // (rebuilt from the current systems and measures, so barline fixes in the page editor are taken into account).
+// (or, for scans, from the noteheads, clefs and keys found in the page images: see bitmapnotes.js)
+const fromPages = s => !!s && (s.source === 'pdf' || s.source === 'scan');
+let scanCache = { key: '', items: null }; // symbols found in the images depend on the systems only
 function pdfScore() {
-  if (!project.pages.some(p => p.glyphs && p.glyphs.length) || !project.measures.length) return null;
-  return scoreFromPdfGlyphs(project.pages, project.systems, project.measures);
+  if (!project.measures.length) return null;
+  const glyph = project.pages.some(p => p.glyphs && p.glyphs.length) ? scoreFromPdfGlyphs(project.pages, project.systems, project.measures) : null;
+  if (glyph) return glyph;
+  const key = JSON.stringify(project.systems.map(s => [s.page, s.x0, s.x1, s.y0, s.y1, s.staves.map(t => [t.top, t.bottom])]));
+  if (scanCache.key !== key) scanCache = { key, items: bitmapSymbols(project.pages, project.systems) };
+  return scoreFromBitmap(project.pages, project.systems, project.measures, scanCache.items);
 }
-function alignmentScore() { return score && score.source !== 'pdf' ? score : pdfScore(); }
+function alignmentScore() { return score && !fromPages(score) ? score : pdfScore(); }
 
 $('bAlign').onclick = async () => {
   try {
     $('bAlign').disabled = true;
     const t0 = performance.now();
     const sc = alignmentScore();
-    if (!sc) throw new Error('no MusicXML/MIDI loaded and no notes could be read from the PDF');
-    if (sc.source === 'pdf') score = sc;
+    if (!sc) throw new Error('no MusicXML/MIDI loaded and no notes could be read from the score pages');
+    if (fromPages(sc)) score = sc;
     // In/Out points limit the audio that is aligned (the end only when it was set by hand)
     const res = await alignScoreToAudio(sc, audioBuffer, status, { start: project.startTime || 0, end: project.userEnd ? project.endTime : Infinity });
     pushUndo();
@@ -377,7 +400,7 @@ $('bDelPage').onclick = () => {
   reindex();
   undoStack.length = 0; redoStack.length = 0;
   curPage = Math.max(0, Math.min(p, project.pages.length - 1));
-  if (score && score.source === 'pdf') score = project.pages.length ? pdfScore() : null;
+  if (fromPages(score)) score = project.pages.length ? pdfScore() : null;
   status(`Removed page ${p + 1}.`);
   changed();
 };

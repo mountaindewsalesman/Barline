@@ -1,15 +1,16 @@
-// node test/run.js <cmd> args...   (serves repo root + an assets dir on :8765)
+// node test/run.js <cmd> args...   (serves repo root + an assets dir on :8765, or $PORT)
 //   align <score> <audio> [truth.json]     layout <page files...>
 //   pdfscore <pdf> [ref.musicxml]          alignpdf <pdf> <audio> [truth.json]
 const { chromium } = require('playwright');
 const http = require('http'), fs = require('fs'), path = require('path');
 const root = path.resolve(__dirname, '..'), assets = process.env.ASSETS || '/tmp';
+const PORT = +process.env.PORT || 8765;
 const types = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css' };
 const srv = http.createServer((q, r) => {
   const u = decodeURIComponent(q.url.split('?')[0]);
   const f = u.startsWith('/assets/') ? path.join(assets, u.slice(8)) : path.join(root, u);
   fs.readFile(f, (e, d) => { if (e) { r.writeHead(404); r.end(); return; } r.writeHead(200, { 'Content-Type': types[path.extname(f)] || 'application/octet-stream' }); r.end(d); });
-}).listen(8765);
+}).listen(PORT);
 // truth: [{label, t}] (printed measure number, first occurrence) or [{measure, t}] or [{number, occurrence, t}] where number = 0-based measure index (ASAP downbeats_score_map)
 function report(r, truth) {
   const occ = {}, ours = new Map();
@@ -44,7 +45,7 @@ function report(r, truth) {
   if (process.env.RF) await p.addInitScript(`window.__rf = ${process.env.RF}`);
   if (process.env.BL) await p.addInitScript(`window.__bl = ${process.env.BL}`);
   if (process.env.BC) await p.addInitScript(`window.__bc = ${process.env.BC}`);
-  await p.goto('http://localhost:8765/test/harness.html'); await p.waitForFunction('window.ready'); if (process.env.NOVEC) await p.evaluate(() => { window.NOVEC = true; }); // NOVEC=1: image detection only
+  await p.goto(`http://localhost:${PORT}/test/harness.html`); await p.waitForFunction('window.ready'); if (process.env.NOVEC) await p.evaluate(() => { window.NOVEC = true; }); if (process.env.DETAIL) await p.evaluate(() => { window.DETAIL = true; }); // NOVEC=1: image detection only
   const [cmd, ...args] = process.argv.slice(2);
   try {
     if (cmd === 'align') {
@@ -53,6 +54,15 @@ function report(r, truth) {
       console.log('timing', JSON.stringify({ decodeMs: r.decodeMs, ...r.timings, heapMB: r.heapMB }));
       if (args[2]) report(r, JSON.parse(fs.readFileSync(path.join(assets, args[2]))));
       if (process.env.DUMP) fs.writeFileSync(process.env.DUMP, JSON.stringify(r.events));
+    } else if (cmd === 'scanscore') { // scanscore <ref.musicxml|-> <page images...>
+      console.log(JSON.stringify(await p.evaluate(([r, u]) => runScanScore(u, r), [args[0] === '-' ? null : `/assets/${args[0]}`, args.slice(1).map(a => `/assets/${a}`)])));
+    } else if (cmd === 'alignscan') { // alignscan <audio> <truth.json> <page images...>
+      const r = await p.evaluate(([a, u]) => runAlignScan(u, a), [`/assets/${args[0]}`, args.slice(2).map(a => `/assets/${a}`)]);
+      console.log(`aligned ${r.events.length} measure events from notes found in the images (${r.nMeasures} measures, ${r.notes} notes) in ${(r.ms / 1000).toFixed(1)}s`);
+      report(r, JSON.parse(fs.readFileSync(path.join(assets, args[1]))));
+    } else if (cmd === 'scandebug') { // scandebug <system index> <out.png> <page images...>
+      const r = await p.evaluate(([si, u]) => scanDebug(u, si), [+args[0], args.slice(2).map(a => `/assets/${a}`)]);
+      fs.writeFileSync(args[1], Buffer.from(r.png.split(',')[1], 'base64')); console.log('line thickness', r.lt, 'systems', r.systems, 'space', r.sp);
     } else if (cmd === 'pdfscore') {
       console.log(JSON.stringify(await p.evaluate(([a, b]) => runPdfScore(a, b), [`/assets/${args[0]}`, args[1] ? `/assets/${args[1]}` : null])));
     } else if (cmd === 'alignpdf') {

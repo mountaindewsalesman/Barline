@@ -86,6 +86,12 @@ function clefBase(clef) {
 // Returns a score ({measures, notes, tempoMap, playOrder, fermatas, source:'pdf', stats}) or null
 // when the pages carry no recognisable music font.
 export function scoreFromPdfGlyphs(pages, systems, measures) {
+  const r = glyphSymbols(pages, systems);
+  return r && scoreFromSymbols(pages, systems, measures, r.items, r.heads, { legacyOffset: r.offset, staffShifts: r.shift.size });
+}
+
+// Music-font characters -> symbols [{si, staff, kind, a, b, x, y, size, step}] (step: half-spaces above the bottom line)
+function glyphSymbols(pages, systems) {
   // 1. classify glyphs; keep those inside a system
   const items = [];
   systems.forEach((sys, si) => {
@@ -121,7 +127,13 @@ export function scoreFromPdfGlyphs(pages, systems, measures) {
   for (const it of items) if (it.kind === 'head' || it.kind === 'acc') {
     it.step = Math.round(stepOf(systems[it.si].staves[it.staff], it.y) - offset) + (shift.get(it.si + ':' + it.staff) || 0);
   }
+  return { items, heads, offset, shift };
+}
 
+// Symbols (from the music font, or found in the image by bitmapnotes.js) -> rough score.
+// items: every symbol; heads: the noteheads among them that count as notes (grace notes left out).
+// A {kind:'key', a: fifths} item gives a staff's key signature directly (else it is read from the accidentals).
+export function scoreFromSymbols(pages, systems, measures, items, heads, extraStats = {}) {
   // 3. per system and staff: clefs and key signature
   const byStaff = new Map(); // `${si}:${k}` -> items sorted by x
   for (const it of items) { const key = it.si + ':' + it.staff; if (!byStaff.has(key)) byStaff.set(key, []); byStaff.get(key).push(it); }
@@ -143,7 +155,9 @@ export function scoreFromPdfGlyphs(pages, systems, measures) {
       // key signature: the run of accidentals right after the opening clef, before any note
       let key = lastKey[k] ?? 0;
       const c0 = clefs.length && clefs[0].x < sys.x0 + staffSpace(st) * 4 ? clefs[0] : null;
-      if (c0) {
+      const given = arr.find(i => i.kind === 'key');
+      if (given) key = given.a;
+      else if (c0) {
         const sp = staffSpace(st), firstHead = arr.find(i => i.kind === 'head' && i.x > c0.x);
         const run = []; let x = c0.x;
         for (const i of arr) {
@@ -187,6 +201,11 @@ export function scoreFromPdfGlyphs(pages, systems, measures) {
     const near = x => items.filter(it => it.si === m.system && it.staff === 0 && Math.abs(it.x - x) < sp * 2.5);
     const atStart = near(m.x0), atEnd = near(m.x1);
     if (atStart.some(it => (it.kind === 'repeat' && it.a !== 'end') || (it.kind === 'repeatDot' && it.x > m.x0))) out[i].repeatStart = true;
+    // at the start of a line the repeat sign stands after the clef and key, before the first note
+    if (out[i].newSystem && !out[i].repeatStart) {
+      const firstHead = Math.min(...heads.filter(h => h.si === m.system && h.x > m.x0 && h.x < m.x1).map(h => h.x));
+      if (items.some(it => it.si === m.system && it.staff === 0 && it.kind === 'repeatDot' && it.x > m.x0 && it.x < firstHead && it.x < m.x0 + sp * 14)) out[i].repeatStart = true;
+    }
     if (atEnd.some(it => (it.kind === 'repeat' && it.a !== 'start') || (it.kind === 'repeatDot' && it.x < m.x1))) out[i].repeatEnd = 2;
   });
   // voltas: "1." / "2." written above the first staff at the start of a measure
@@ -245,7 +264,7 @@ export function scoreFromPdfGlyphs(pages, systems, measures) {
   notes.sort((a, b) => a.onsetQ - b.onsetQ || a.pitch - b.pitch);
 
   const score = { measures: out, notes, tempoMap: [{ q: 0, bpm: 100 }], tempo: 100, fermatas, source: 'pdf',
-    stats: { notes: notes.length, measures: out.length, repeats: out.filter(m => m.repeatStart || m.repeatEnd).length, legacyOffset: offset, staffShifts: shift.size } };
+    stats: { notes: notes.length, measures: out.length, repeats: out.filter(m => m.repeatStart || m.repeatEnd).length, ...extraStats } };
   score.playOrder = unfoldRepeats(out);
   return score;
 }

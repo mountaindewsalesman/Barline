@@ -186,7 +186,7 @@ function deskew(canvas) {
 
 // Pages sorted by file name order of selection is the user's responsibility; images keep selection order.
 
-function binarize(canvas) {
+export function binarize(canvas) {
   const { width: w, height: h } = canvas;
   const data = canvas.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, w, h).data;
   // Otsu threshold on luminance
@@ -206,6 +206,32 @@ function binarize(canvas) {
     if (between > best) { best = between; thr = t; }
   }
   thr = Math.min(Math.max(thr, 90), 210);
+  // Scans: paper with noise and blurred thin lines that Otsu's threshold (between paper and solid
+  // ink) loses. Average 3 pixels along the row (keeps horizontal lines, lowers the noise) and use a
+  // threshold just below the paper level instead. Clean renders (no paper noise) keep Otsu's.
+  let P = 128; for (let t = 129; t < 256; t++) if (hist[t] > hist[P]) P = t;
+  let lo = P; while (lo > 0 && hist[lo - 1] > hist[P] / 2) lo--;
+  const sigma = (P - lo) / 1.18; // half width at half maximum of the paper peak, on the dark side
+  if (sigma >= 1 || P <= 252) {
+    const sm = new Uint8Array(w * h);
+    for (let y = 0; y < h; y++) { const r = y * w; sm[r] = lum[r]; sm[r + w - 1] = lum[r + w - 1]; for (let x = 1; x < w - 1; x++) sm[r + x] = (lum[r + x - 1] + lum[r + x] + lum[r + x + 1]) / 3; }
+    let n = 0, K = 0; const cut = lum.length * 0.01; for (let t = 0; t < 256; t++) { n += hist[t]; if (n >= cut) { K = t; break; } }
+    const t2 = Math.min(P - 4 * sigma / Math.sqrt(3), P - 0.25 * (P - K));
+    if (globalThis.SF_BIN_LOG) globalThis.SF_BIN_LOG.push({ P, sigma, K, thr, t2 });
+    if (t2 > thr) {
+      // a thin line that falls between two pixel rows is two light rows: count a pixel as ink also when it
+      // and its upper or lower neighbour are together as dark as one ink pixel
+      const T = P - t2, bin = new Uint8Array(w * h);
+      for (let i = 0; i < bin.length; i++) {
+        const d = P - sm[i];
+        if (d >= T) { bin[i] = 1; continue; }
+        if (d < T * 0.4) continue;
+        const du = i >= w ? P - sm[i - w] : 0, dd = i + w < bin.length ? P - sm[i + w] : 0;
+        if (d + Math.max(du, dd) >= T * 1.5) bin[i] = 1;
+      }
+      return { bin, lum, w, h, scan: true };
+    }
+  }
   const bin = new Uint8Array(w * h);
   for (let i = 0; i < bin.length; i++) bin[i] = lum[i] < thr ? 1 : 0;
   return { bin, lum, w, h };
@@ -422,7 +448,7 @@ export function analyzePage(canvas, opts = {}) {
     };
     const bridges = runs.map(([xa, xe]) => sts.slice(1).map((_, g) => gapBridged(g, xa, xe)));
     if (opts.debug) opts.debug.push({ y0, minCov, lean, runs, bridges, isBarCols: [...isBar.keys()].filter(x => isBar[x]).length });
-    return { x0, x1, y0, y1, sts, runs, bridges };
+    return { x0, x1, y0, y1, sts, runs, bridges, cov, minCov };
   });
   // Barline style is the same across a page: pool the votes of all systems with the same number of
   // staves (a system holding a single bar has only its closing barline to vote with).
@@ -440,14 +466,48 @@ export function analyzePage(canvas, opts = {}) {
     pre.forEach((r, k) => { const d = hd.y < r.y0 ? r.y0 - hd.y : hd.y > r.y1 ? hd.y - r.y1 : 0; if (d <= bd && hd.x > r.x0 - space && hd.x < r.x1 + space) { bd = d; best = k; } });
     if (best >= 0) ownHeads[best].push(hd);
   }
-  const result = pre.map(({ x0, x1, y0, y1, sts, runs, bridges }, si) => {
+  const result = pre.map(({ x0, x1, y0, y1, sts, runs, bridges, cov, minCov }, si) => {
     // with known noteheads, stems are rejected by the notehead test below instead (some programs draw
     // section double barlines staff by staff, without crossing the gaps)
-    const barred = opts.heads && opts.heads.length ? [] : votes.get(sts.length).map(n => n >= 2);
+    // (heads found in a scan's image, opts.approxHeads, are not exact enough for that: keep the image tests)
+    const exactHeads = opts.heads && opts.heads.length && !opts.approxHeads;
+    const barred = exactHeads ? [] : votes.get(sts.length).map(n => n >= 2);
     let cands = runs.filter((_, k) => barred.every((need, g) => !need || bridges[k][g])).map(([xa, xe]) => (xa + xe) / 2);
+    // section double barlines are sometimes drawn staff by staff, without crossing the gaps: keep a line
+    // through every staff that has a second thin line a fraction of a space beside it in some staff
+    // (white between the two), both stopping at the staff edges, where chord stems run on. Not near
+    // the system end, where a courtesy time signature's strokes could pass for the second line.
+    if (barred.some(Boolean)) {
+      // a line that stops at the staff's edges in every staff (a stem runs on past one of them)
+      const clean = (xa, xe) => sts.every(st => {
+        for (const y of [Math.round(st.top - space * 0.5), Math.round(st.bottom + space * 0.5)])
+          for (let x = xa - 1; x <= xe + 1; x++) if (y >= 0 && y < h && x >= 0 && x < w && faint(x, y)) return false;
+        return true;
+      });
+      // the second line of the pair, in some staff: [xa, xe] of the twin, or null
+      const twin = (xa, xe) => {
+        for (const c of cov) for (const dir of [-1, 1]) {
+          const from = dir < 0 ? xa : xe;
+          let gap = false;
+          for (let d = 1; d <= Math.round(space * 0.8); d++) {
+            const x = from + dir * d; if (x < x0 || x > x1) break;
+            if (c[x] < 0.3) gap = true;
+            else if (gap && d >= space * 0.2 && c[x] >= minCov) { let e = x; while (c[e + dir] >= minCov && Math.abs(e - x) < space * 0.5) e += dir; return dir < 0 ? [e, x] : [x, e]; }
+          }
+        }
+        return null;
+      };
+      runs.forEach(([xa, xe]) => {
+        const m = (xa + xe) / 2;
+        if (xa - x0 < space * 1.5 || x1 - xe < space * 9 || cands.includes(m) || !clean(xa, xe)) return;
+        const tw = twin(xa, xe);
+        if (tw && clean(tw[0], tw[1])) cands.push(m);
+      });
+      cands.sort((a, b) => a - b);
+    }
     // PDFs from notation software tell us where the noteheads are (opts.heads, from the music font):
     // a stem is attached at a notehead's left or right edge, a barline never touches one.
-    if (opts.heads && opts.heads.length) {
+    if (exactHeads) {
       const sysHeads = ownHeads[si];
       // a head outside the staves (on ledger lines) only owns a stem that reaches it
       const reaches = (c, hd) => {
