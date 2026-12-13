@@ -1,6 +1,6 @@
 // Score-to-audio alignment: multiscale dynamic time warping on chroma features.
 
-import { FPS, audioChroma, notesChroma, monoResampled, percentile } from './audio.js';
+import { FPS, audioChroma, notesChroma, monoResampled, percentile, refineOnsets } from './audio.js';
 import { performanceFromScore } from './musicxml.js';
 
 const ONSET_WEIGHT = () => globalThis.SF_ONSET_WEIGHT ?? 0.5;
@@ -99,7 +99,7 @@ function alignFeatures(X, n, Y, m, hold, pen = STEP_PEN()) {
   }, pen, hold, Math.round(FERMATA_MAX() * FPS));
 }
 
-const LATENCY_COMP = 0.05; // seconds
+const REFINE = () => globalThis.SF_REFINE ?? true;
 const TWO_PASS = () => globalThis.SF_TWO_PASS ?? true;
 const TEMPO_WINDOW = () => globalThis.SF_TEMPO_WINDOW ?? 8; // seconds of smoothing for the tempo curve
 
@@ -192,8 +192,17 @@ export async function alignScoreToAudio(score, audioBuffer, onProgress = () => {
 
   const firstJ = rowStarts(path, S.n);
   const toAudio = tScore => (interp(firstJ, tScore * FPS) + first) / FPS;
-  // measured on real recordings, alignment lands ~40-90 ms after the annotated onsets: compensate
-  const events = cur.measureStarts.map(ms => ({ measure: ms.measure, t: Math.max(0, toAudio(ms.t) - LATENCY_COMP) }));
+  const events = cur.measureStarts.map(ms => ({ measure: ms.measure, t: toAudio(ms.t) }));
+  if (REFINE()) {
+    onProgress('Refining onsets…');
+    // pitches that start exactly on each bar line (in the current score timeline)
+    const starts = new Map();
+    for (const nt of cur.notes) { if (nt.onset === false) continue; const k = Math.round(nt.t * 1000); (starts.get(k) || starts.set(k, []).get(k)).push(nt.pitch); }
+    const r = refineOnsets(samples, events.map((ev, i) => ({ t: ev.t, pitches: starts.get(Math.round(cur.measureStarts[i].t * 1000)) })));
+    for (let i = 0; i < events.length; i++) if (!Number.isNaN(r[i])) events[i].t = r[i];
+    for (let i = 1; i < events.length; i++) events[i].t = Math.max(events[i].t, events[i - 1].t + 0.01);
+    lap('refineMs');
+  }
   events[0].t = Math.min(events[0].t, (first) / FPS + 0.05);
   delete T.t0;
   const timings = { ...T, passes: pass, scoreFrames: S.n, audioFrames: last - first + 1, dtwCells: STATS.cells, fullMatrixCells: S.n * (last - first + 1) };

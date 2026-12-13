@@ -12,6 +12,7 @@ window.runAlign = async (scoreUrl, audioUrl) => {
   if (window.__fm !== undefined) globalThis.SF_FERMATA_MAX = window.__fm;
   if (window.__tp !== undefined) globalThis.SF_TWO_PASS = window.__tp;
   if (window.__tw !== undefined) globalThis.SF_TEMPO_WINDOW = window.__tw;
+  if (window.__rf !== undefined) globalThis.SF_REFINE = window.__rf;
   const f = await fileFrom(scoreUrl);
   const score = /\.midi?$/i.test(f.name) ? parseMIDI(await f.arrayBuffer()) : await loadMusicXMLFile(f);
   const ab = await (await fetch(audioUrl)).arrayBuffer();

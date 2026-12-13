@@ -98,33 +98,39 @@ original tuning), aligned from the *written-pitch* MusicXML (transposing instrum
 
 | recordings | measures | median error | within 0.25 s | within 0.5 s | within 1 s |
 |---|---|---|---|---|---|
-| 80 | 1008 | 48 ms | 95.2 % | 98.1 % | 99.4 % |
+| 80 | 1008 | 40 ms | 93.7 % | 98.1 % | 99.4 % |
 
 Layout detection on the dataset's 20 engraved orchestral PDFs finds every system in all 20, with exact barline counts in 18 (the other 2 are off by one, fixed by *Fit measures to MusicXML*).
 
 **Piano**: MAESTRO concert audio with [ASAP](https://github.com/fosfrancesco/asap-dataset) downbeat annotations:
 
-| piece | measures | mean error | within 0.5 s |
-|---|---|---|---|
-| Bach, Fugue BWV 846 | 26 | 27 ms | 100 % |
-| Haydn, Sonata Hob. XVI:39/iii (with repeats) | 242 | 34 ms | 100 % |
-| Mozart, Sonata K. 332/i | 229 | 36 ms | 100 % |
-| Schubert, Impromptu D. 899/3 | 84 | 82 ms | 98 % |
-| Debussy, Pour le piano/i | 162 | 63 ms | 98 % |
-| Chopin, Ballade no. 1 | 264 | 76 ms | 98 % |
-| Liszt, Mephisto Waltz no. 1 | 900 | 141 ms | 93 % |
+| piece | measures | median error | mean error | within 0.5 s |
+|---|---|---|---|---|
+| Bach, Fugue BWV 846 | 26 | 10 ms | 15 ms | 100 % |
+| Haydn, Sonata Hob. XVI:39/iii (with repeats) | 242 | 7 ms | 9 ms | 100 % |
+| Mozart, Sonata K. 332/i | 229 | 8 ms | 12 ms | 100 % |
+| Schubert, Impromptu D. 899/3 | 84 | 12 ms | 64 ms | 98 % |
+| Debussy, Pour le piano/i | 162 | 10 ms | 53 ms | 98 % |
+| Chopin, Ballade no. 1 | 264 | 11 ms | 60 ms | 97 % |
+| Liszt, Mephisto Waltz no. 1 | 900 | 21 ms | 137 ms | 93 % |
 
 **Whole movements** ([Beethoven Symphony Dataset](https://zenodo.org/records/20344500), score MIDI at nominal tempo
 with no fermatas; the reference is the dataset's automatic alignment, so take these as indicative):
 
 | recording | length | notes | bars | median error | within 0.5 s | within 1 s |
 |---|---|---|---|---|---|---|
-| Eroica/i, Karajan 1962 | 14.8 min | 27 k | 665 | 104 ms | 89 % | 97 % |
-| Ninth/iv, Furtwängler 1955 | 25.1 min | 49 k | 887 | 145 ms | 82 % | 93 % |
+| Eroica/i, Karajan 1962 | 14.8 min | 27 k | 665 | 137 ms | 89 % | 97 % |
+| Ninth/iv, Furtwängler 1955 | 25.1 min | 49 k | 887 | 164 ms | 82 % | 93 % |
 
 The Ninth's misses cluster in the recitatives, the "vor Gott" fermata and the prestissimo coda: places where a
 conductor departs furthest from the page. Alignment runs in two passes (a loose pass gives a smoothed tempo
-curve, the score is re-timed by it, then a strict pass) and subtracts a measured 50 ms latency.
+curve, the score is re-timed by it, then a strict pass). Each bar time is then refined to the actual attack: chroma frames (46 ms hop, 186 ms
+window) can't place an attack precisely, and with reverb, pedal or soft entries a frame only resembles the new
+chord once the old sound has faded, so raw DTW times run 40–90 ms late on real recordings (but not on clean
+synthetic audio). Within ±0.2 s of the DTW estimate, a fine-hop (11.6 ms) spectral flux restricted to the pitches
+that begin on that downbeat finds the attack; the bar moves there only if the attack clearly stands out.
+This removed the piano bias (+39 ms → −1 ms); orchestral bar starts still read ~30 ms late against the human
+annotations, where soft string and wind entries build up gradually.
 
 ### Performance (single thread, headless Chromium on a cloud VM)
 
@@ -132,9 +138,9 @@ curve, the score is re-timed by it, then a strict pass) and subtracts a measured
 |---|---|
 | PDF render (pdf.js, 2200 px wide) | 60–150 ms / page |
 | layout analysis | ~100 ms / page ≈ 10 ms / staff (piano), 5 ms / staff (orchestra) |
-| alignment, piano (2–11 min) | 130–160× realtime (Chopin Ballade 9 min: 3.9 s) |
-| alignment, Eroica/i (15 min, 27 k notes) | 7.1 s, ~270 MB heap |
-| alignment, Ninth/iv (25 min, 49 k notes) | 14.7 s (features 7 s, DTW 6.6 s), ~520 MB heap |
+| alignment, piano (2–11 min) | 100–150× realtime (Chopin Ballade 9 min: 4.7 s, of which 0.8 s onset refinement) |
+| alignment, Eroica/i (15 min, 27 k notes) | 9.3 s (2.2 s onset refinement), ~270 MB heap |
+| alignment, Ninth/iv (25 min, 49 k notes) | 17.4 s (features 7 s, DTW 6.6 s, refinement 2.7 s), ~520 MB heap |
 | video export 1080p | ~3× realtime (static lines), ~3× (scroll) |
 | video export 4K | ~1× realtime |
 

@@ -183,3 +183,52 @@ export function percentile(arr, p) {
   const s = Float32Array.from(arr).sort();
   return s[Math.min(s.length - 1, Math.floor(p * s.length))];
 }
+
+// Onset refinement. Chroma frames (46 ms hop, 186 ms window) cannot place an attack precisely, and with
+// reverb, pedal or soft entries the frames only "look like" the new chord once the old sound has faded,
+// so DTW times land late. For each event we look near its DTW time at a fine hop for an attack in the
+// pitches the score says begin there, and move the event onto it when the attack is clear.
+// events: [{t, pitches:[midi]}] (seconds); returns refined times (NaN = keep the DTW time).
+const R_NFFT = 2048, R_HOP = 256;
+export function refineOnsets(samples, events, { radius = 0.2, sigma = 0.1, minContrast = 2 } = {}) {
+  const sr = FEATURE_SR, win = new Float32Array(R_NFFT);
+  for (let i = 0; i < R_NFFT; i++) win[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / R_NFFT);
+  const re = new Float32Array(R_NFFT), im = new Float32Array(R_NFFT);
+  const out = new Float64Array(events.length).fill(NaN);
+  for (let e = 0; e < events.length; e++) {
+    const { t, pitches } = events[e];
+    if (!pitches || !pitches.length) continue;
+    // FFT bins belonging to each target pitch: fundamental, octave and twelfth, +-0.5 semitone
+    const bins = [];
+    for (const p of new Set(pitches)) for (const h of [0, 12, 19]) {
+      const f0 = 440 * 2 ** ((p + h - 69) / 12);
+      const lo = Math.max(1, Math.floor(f0 * 2 ** (-0.5 / 12) * R_NFFT / sr)), hi = Math.ceil(f0 * 2 ** (0.5 / 12) * R_NFFT / sr);
+      if (hi < R_NFFT / 2) bins.push([lo, hi]);
+    }
+    if (!bins.length) continue;
+    const f0 = Math.floor((t - radius) * sr / R_HOP) - 1, f1 = Math.ceil((t + radius) * sr / R_HOP);
+    const band = [];
+    for (let f = f0; f <= f1; f++) {
+      const off = f * R_HOP - R_NFFT / 2;
+      for (let i = 0; i < R_NFFT; i++) { re[i] = (samples[off + i] || 0) * win[i]; im[i] = 0; }
+      fft(re, im);
+      band.push(bins.map(([lo, hi]) => { let s = 0; for (let k = lo; k <= hi; k++) s += re[k] * re[k] + im[k] * im[k]; return s; }));
+    }
+    let ref = 0; for (const b of band) for (const v of b) ref = Math.max(ref, v);
+    if (!ref) continue;
+    const nov = [];
+    for (let i = 1; i < band.length; i++) {
+      let d = 0; for (let k = 0; k < bins.length; k++) d += Math.max(0, Math.log1p(1000 * band[i][k] / ref) - Math.log1p(1000 * band[i - 1][k] / ref));
+      nov.push(d);
+    }
+    // frame i of nov is centred at (f0 + 1 + i) * R_HOP; prefer peaks near the DTW estimate
+    let best = -1, bestScore = 0;
+    for (let i = 0; i < nov.length; i++) {
+      const ti = (f0 + 1 + i) * R_HOP / sr, sc = nov[i] * Math.exp(-((ti - t) ** 2) / (2 * sigma * sigma));
+      if (sc > bestScore) { bestScore = sc; best = i; }
+    }
+    const sorted = [...nov].sort((a, b) => a - b), med = sorted[sorted.length >> 1] || 1e-9;
+    if (best >= 0 && nov[best] > minContrast * med) out[e] = (f0 + 1 + best) * R_HOP / sr;
+  }
+  return out;
+}
