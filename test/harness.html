@@ -10,13 +10,15 @@ window.runAlign = async (scoreUrl, audioUrl) => {
   if (window.__fh !== undefined) globalThis.SF_FERMATA_HOLD = window.__fh;
   if (window.__sf !== undefined) globalThis.SF_SKIP_FINAL = window.__sf;
   if (window.__fm !== undefined) globalThis.SF_FERMATA_MAX = window.__fm;
+  if (window.__tp !== undefined) globalThis.SF_TWO_PASS = window.__tp;
+  if (window.__tw !== undefined) globalThis.SF_TEMPO_WINDOW = window.__tw;
   const f = await fileFrom(scoreUrl);
   const score = /\.midi?$/i.test(f.name) ? parseMIDI(await f.arrayBuffer()) : await loadMusicXMLFile(f);
   const ab = await (await fetch(audioUrl)).arrayBuffer();
-  const ctx = new AudioContext(); const audio = await ctx.decodeAudioData(ab);
+  const td = performance.now(); const ctx = new AudioContext(); const audio = await ctx.decodeAudioData(ab); const decodeMs = Math.round(performance.now() - td);
   const t0 = performance.now();
   const res = await alignScoreToAudio(score, audio, () => {});
-  return { path: res.path.filter((_, i) => i % 20 === 0), audioStart: res.audioStart, events: res.events, ms: performance.now() - t0, nMeasures: score.measures.length, playOrder: score.playOrder, numbers: score.measures.map(m => m.number) };
+  return { timings: res.timings, heapMB: performance.memory ? Math.round(performance.memory.usedJSHeapSize / 1e6) : null, decodeMs, notes: score.notes.length, path: res.path.filter((_, i) => i % 20 === 0), audioStart: res.audioStart, events: res.events, ms: performance.now() - t0, nMeasures: score.measures.length, playOrder: score.playOrder, numbers: score.measures.map(m => m.number) };
 };
 window.runLayout = async (urls) => {
   const files = await Promise.all(urls.map(fileFrom));
@@ -24,6 +26,15 @@ window.runLayout = async (urls) => {
   const an = pages.map(p => analyzePage(p.canvas));
   const L = buildLayout(pages, an);
   return { pages: pages.length, systems: L.systems.map(s => ({ page: s.page, staves: s.staves.length, x0: s.x0, x1: s.x1, y0: Math.round(s.y0), y1: Math.round(s.y1) })), measuresPerSystem: L.systems.map((_, i) => L.measures.filter(m => m.system === i).length) };
+};
+window.runLayoutTimed = async (urls) => {
+  const files = await Promise.all(urls.map(fileFrom));
+  const t0 = performance.now();
+  const pages = await loadScoreFiles(files);
+  const renderMs = performance.now() - t0;
+  const per = [];
+  for (const p of pages) { const a = performance.now(); const an = analyzePage(p.canvas); per.push({ ms: performance.now() - a, systems: an.systems.length, staves: an.systems.reduce((x, s) => x + s.staves.length, 0), w: p.canvas.width, h: p.canvas.height }); }
+  return { pages: pages.length, renderMs, per };
 };
 window.ready = true;
 </script></body></html>

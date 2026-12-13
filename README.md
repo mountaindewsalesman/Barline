@@ -98,7 +98,7 @@ original tuning), aligned from the *written-pitch* MusicXML (transposing instrum
 
 | recordings | measures | median error | within 0.25 s | within 0.5 s | within 1 s |
 |---|---|---|---|---|---|
-| 80 | 1008 | 65 ms | 94.8 % | 98.6 % | 99.7 % |
+| 80 | 1008 | 48 ms | 95.2 % | 98.1 % | 99.4 % |
 
 Layout detection on the dataset's 20 engraved orchestral PDFs finds every system in all 20, with exact barline counts in 18 (the other 2 are off by one, fixed by *Fit measures to MusicXML*).
 
@@ -106,13 +106,41 @@ Layout detection on the dataset's 20 engraved orchestral PDFs finds every system
 
 | piece | measures | mean error | within 0.5 s |
 |---|---|---|---|
-| Bach, Fugue BWV 846 | 26 | 40 ms | 100 % |
-| Haydn, Sonata Hob. XVI:39/iii (with repeats) | 242 | 30 ms | 100 % |
-| Mozart, Sonata K. 332/i | 229 | 30 ms | 100 % |
-| Schubert, Impromptu D. 899/3 | 86 | 100 ms | 98 % |
-| Debussy, Pour le piano/i | 162 | 70 ms | 97 % |
-| Chopin, Ballade no. 1 | 264 | 160 ms | 94 % |
-| Liszt, Mephisto Waltz no. 1 | 903 | 220 ms | 90 % |
+| Bach, Fugue BWV 846 | 26 | 27 ms | 100 % |
+| Haydn, Sonata Hob. XVI:39/iii (with repeats) | 242 | 34 ms | 100 % |
+| Mozart, Sonata K. 332/i | 229 | 36 ms | 100 % |
+| Schubert, Impromptu D. 899/3 | 84 | 82 ms | 98 % |
+| Debussy, Pour le piano/i | 162 | 63 ms | 98 % |
+| Chopin, Ballade no. 1 | 264 | 76 ms | 98 % |
+| Liszt, Mephisto Waltz no. 1 | 900 | 141 ms | 93 % |
+
+**Whole movements** ([Beethoven Symphony Dataset](https://zenodo.org/records/20344500), score MIDI at nominal tempo
+with no fermatas; the reference is the dataset's automatic alignment, so take these as indicative):
+
+| recording | length | notes | bars | median error | within 0.5 s | within 1 s |
+|---|---|---|---|---|---|---|
+| Eroica/i, Karajan 1962 | 14.8 min | 27 k | 665 | 104 ms | 89 % | 97 % |
+| Ninth/iv, Furtwängler 1955 | 25.1 min | 49 k | 887 | 145 ms | 82 % | 93 % |
+
+The Ninth's misses cluster in the recitatives, the "vor Gott" fermata and the prestissimo coda: places where a
+conductor departs furthest from the page. Alignment runs in two passes (a loose pass gives a smoothed tempo
+curve, the score is re-timed by it, then a strict pass) and subtracts a measured 50 ms latency.
+
+### Performance (one laptop-class core, Chromium)
+
+| stage | cost |
+|---|---|
+| PDF render (pdf.js, 2200 px wide) | 60–150 ms / page |
+| layout analysis | ~100 ms / page ≈ 10 ms / staff (piano), 5 ms / staff (orchestra) |
+| alignment, piano (2–11 min) | 130–160× realtime (Chopin Ballade 9 min: 3.9 s) |
+| alignment, Eroica/i (15 min, 27 k notes) | 7.1 s, ~270 MB heap |
+| alignment, Ninth/iv (25 min, 49 k notes) | 14.7 s (features 7 s, DTW 6.6 s), ~520 MB heap |
+| video export 1080p | ~3× realtime (static lines), ~3× (scroll) |
+| video export 4K | ~1× realtime |
+
+Alignment cost grows with audio length, not note density: score features are cheap and the banded multiscale
+DTW visits ~13 % of the full cost matrix. Export streams straight to disk where the browser supports the
+File System Access API (Chrome/Edge), so long 4K videos don't have to fit in memory.
 
 Hardest material: virtuoso piano writing with heavy pedal (Liszt, the Chopin coda), where some bars are off by
 1–4 s and need a drag in the timeline. What made the biggest differences while tuning on these recordings:

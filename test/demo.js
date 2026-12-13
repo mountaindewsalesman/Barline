@@ -17,6 +17,9 @@ const srv = http.createServer((q, r) => {
   const p = await b.newPage({ viewport: { width: 1600, height: 1000 }, acceptDownloads: true });
   p.on('console', m => { if (m.type() === 'error') console.error('[page]', m.text()); });
   p.on('dialog', d => d.accept());
+  // STREAM=1: exercise the stream-to-disk export path with an origin-private file instead of the save dialog
+  if (process.env.STREAM) await p.addInitScript(() => { window.showSaveFilePicker = async () => (await navigator.storage.getDirectory()).getFileHandle('export.mp4', { create: true }); });
+  else await p.addInitScript(() => { delete window.showSaveFilePicker; });
   await p.goto('http://localhost:8770/index.html');
   const st = () => p.textContent('#status');
   const waitStatus = async re => { for (let i = 0; i < 1200; i++) { const s = await st(); if (re.test(s)) return s; await p.waitForTimeout(250); } throw new Error('timeout: ' + await st()); };
@@ -41,11 +44,18 @@ const srv = http.createServer((q, r) => {
   await p.screenshot({ path: out + '-editor.png' });
 
   if (seconds) await p.evaluate(sec => { window.scoreFollow.project.endTime = Math.min(window.scoreFollow.project.endTime, sec); }, +seconds);
-  const dl = p.waitForEvent('download', { timeout: 0 });
   const t0 = Date.now();
-  await p.click('#bExport');
-  const d = await dl;
-  await d.saveAs(out + '.mp4');
+  if (process.env.STREAM) {
+    await p.click('#bExport');
+    await p.waitForFunction(() => /Done|failed/.test(document.querySelector('#exportStat').textContent), null, { timeout: 0 });
+    const dl = p.waitForEvent('download', { timeout: 0 });
+    await p.evaluate(async () => { const f = await (await (await navigator.storage.getDirectory()).getFileHandle('export.mp4')).getFile(); const a = document.createElement('a'); a.href = URL.createObjectURL(f); a.download = 'x.mp4'; a.click(); });
+    await (await dl).saveAs(out + '.mp4');
+  } else {
+    const dl = p.waitForEvent('download', { timeout: 0 });
+    await p.click('#bExport');
+    await (await dl).saveAs(out + '.mp4');
+  }
   console.log('export:', await p.textContent('#exportStat'), `(${((Date.now() - t0) / 1000).toFixed(0)}s wall)`);
   await b.close(); srv.close();
 })().catch(e => { console.error(e); process.exit(1); });

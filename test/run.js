@@ -14,19 +14,20 @@ function report(r, truth) {
   const occ = {}, ours = new Map();
   r.events.forEach(e => { const n = String(e.measure); occ[n] = (occ[n] || 0) + 1; ours.set(n + '#' + occ[n], e.t); });
   const byLabel = new Map(); r.events.forEach(e => { const l = r.numbers[e.measure]; if (!byLabel.has(l)) byLabel.set(l, e.t); });
-  const errs = []; let missing = 0;
+  const errs = [], signed = []; let missing = 0;
   truth.forEach((g, i) => {
     let t;
     if (g.label !== undefined) t = byLabel.get(g.label);
     else if (g.number !== undefined) t = ours.get(g.number + '#' + g.occurrence);
     else t = r.events[i] && r.events[i].measure === g.measure ? r.events[i].t : undefined;
-    if (t === undefined) missing++; else errs.push(Math.abs(t - g.t));
+    if (t === undefined) missing++; else { errs.push(Math.abs(t - g.t)); signed.push(t - g.t); }
   });
   const n = errs.length; errs.sort((a, b) => a - b);
   const pc = x => (100 * errs.filter(e => e < x).length / n).toFixed(0) + '%';
-  const res = { n, missing, mean: errs.reduce((a, b) => a + b, 0) / n, median: errs[n >> 1], p90: errs[Math.floor(n * 0.9)], max: errs[n - 1], lt250: pc(0.25), lt500: pc(0.5), lt1000: pc(1) };
-  console.log(`truth ${truth.length} measures, matched ${n}, unmatched ${missing} | mean ${(res.mean * 1000).toFixed(0)}ms median ${(res.median * 1000).toFixed(0)}ms p90 ${(res.p90 * 1000).toFixed(0)}ms max ${(res.max).toFixed(2)}s | <0.25s ${res.lt250} <0.5s ${res.lt500} <1s ${res.lt1000}`);
-  if (process.env.RESULT) fs.appendFileSync(process.env.RESULT, JSON.stringify({ case: process.argv[4], ...res }) + '\n');
+  signed.sort((a, b) => a - b);
+  const res = { n, missing, signedMedian: signed[n >> 1], mean: errs.reduce((a, b) => a + b, 0) / n, median: errs[n >> 1], p90: errs[Math.floor(n * 0.9)], max: errs[n - 1], lt250: pc(0.25), lt500: pc(0.5), lt1000: pc(1) };
+  console.log(`truth ${truth.length} measures, matched ${n}, unmatched ${missing} | mean ${(res.mean * 1000).toFixed(0)}ms median ${(res.median * 1000).toFixed(0)}ms p90 ${(res.p90 * 1000).toFixed(0)}ms max ${(res.max).toFixed(2)}s bias ${(res.signedMedian * 1000).toFixed(0)}ms | <0.25s ${res.lt250} <0.5s ${res.lt500} <1s ${res.lt1000}`);
+  if (process.env.RESULT) fs.appendFileSync(process.env.RESULT, JSON.stringify({ case: process.argv[4], ...res, timings: r.timings, decodeMs: r.decodeMs, notes: r.notes, measures: r.nMeasures }) + '\n');
 }
 (async () => {
   const b = await chromium.launch({ args: ['--autoplay-policy=no-user-gesture-required'] });
@@ -37,12 +38,15 @@ function report(r, truth) {
   if (process.env.FH) await p.addInitScript(`window.__fh = ${process.env.FH}`);
   if (process.env.SF) await p.addInitScript(`window.__sf = ${process.env.SF}`);
   if (process.env.FM) await p.addInitScript(`window.__fm = ${process.env.FM}`);
+  if (process.env.TP) await p.addInitScript(`window.__tp = ${process.env.TP}`);
+  if (process.env.TW) await p.addInitScript(`window.__tw = ${process.env.TW}`);
   await p.goto('http://localhost:8765/test/harness.html'); await p.waitForFunction('window.ready');
   const [cmd, ...args] = process.argv.slice(2);
   try {
     if (cmd === 'align') {
       const r = await p.evaluate(([s, a]) => runAlign(s, a), [`/assets/${args[0]}`, `/assets/${args[1]}`]);
-      console.log(`aligned ${r.events.length} measure events (score has ${r.nMeasures} measures) in ${(r.ms / 1000).toFixed(1)}s`);
+      console.log(`aligned ${r.events.length} measure events (score has ${r.nMeasures} measures, ${r.notes} notes) in ${(r.ms / 1000).toFixed(1)}s`);
+      console.log('timing', JSON.stringify({ decodeMs: r.decodeMs, ...r.timings, heapMB: r.heapMB }));
       if (args[2]) report(r, JSON.parse(fs.readFileSync(path.join(assets, args[2]))));
       if (process.env.DUMP) fs.writeFileSync(process.env.DUMP, JSON.stringify(r.events));
     } else if (cmd === 'layout') {

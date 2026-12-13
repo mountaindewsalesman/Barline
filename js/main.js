@@ -3,7 +3,7 @@ import { loadMusicXMLFile, parseMIDI } from './musicxml.js';
 import { decodeAudioFile, waveformPeaks } from './audio.js';
 import { alignScoreToAudio } from './align.js';
 import { Renderer, DEFAULT_SETTINGS, scorePosition, eventIndexAt, computeVisits, autoLines } from './render.js';
-import { exportVideo } from './export.js';
+import { exportVideo, chooseFormat } from './export.js';
 
 const $ = id => document.getElementById(id);
 
@@ -561,12 +561,21 @@ $('bExport').onclick = async () => {
   const t0 = performance.now();
   try {
     const end = $('sRange').value === 'test' ? Math.min(duration(), 20) : duration();
-    const { blob, ext, vcodec, acodec } = await exportVideo({
-      renderer, project, audioBuffer, start: 0, end, signal: abortCtl.signal,
+    // Chrome/Edge: write straight to a file the user picks (constant memory for long pieces)
+    let fileHandle = null;
+    if (window.showSaveFilePicker) {
+      const fmt = await chooseFormat(project, !!audioBuffer);
+      try {
+        fileHandle = await window.showSaveFilePicker({ suggestedName: `score-follow.${fmt.ext}`, types: [{ description: 'Video', accept: { [fmt.mime]: ['.' + fmt.ext] } }] });
+      } catch (e) { if (e.name === 'AbortError') throw new Error('Export cancelled'); fileHandle = null; }
+    }
+    const { blob, file, ext, vcodec, acodec } = await exportVideo({
+      renderer, project, audioBuffer, start: 0, end, signal: abortCtl.signal, fileHandle,
       onProgress: (p, msg) => { $('exportProg').value = p; $('exportStat').textContent = msg; },
     });
-    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `score-follow.${ext}`; a.click();
-    $('exportStat').textContent = `Done in ${((performance.now() - t0) / 1000).toFixed(0)} s: ${(blob.size / 1e6).toFixed(1)} MB (${vcodec}${acodec ? ' + ' + acodec : ', no audio'})`;
+    if (blob) { const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `score-follow.${ext}`; a.click(); }
+    const size = (blob || file).size;
+    $('exportStat').textContent = `Done in ${((performance.now() - t0) / 1000).toFixed(0)} s: ${(size / 1e6).toFixed(1)} MB (${vcodec}${acodec ? ' + ' + acodec : ', no audio'})`;
   } catch (err) { console.error(err); $('exportStat').textContent = 'Export failed: ' + err.message; }
   $('bExport').disabled = false; $('bCancel').classList.add('hidden'); $('exportProg').classList.add('hidden');
 };
