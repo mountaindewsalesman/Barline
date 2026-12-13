@@ -1,4 +1,4 @@
-# Score Follow
+# Barline
 
 A browser tool for making **score-following videos**: the printed score plays along with a recording, one or
 more systems (lines) at a time or as a single horizontally scrolling strip, with a playbar and/or a highlighted

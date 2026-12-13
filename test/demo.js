@@ -36,14 +36,14 @@ const srv = http.createServer((q, r) => {
   console.log(await waitStatus(/Aligned|failed/));
 
   if (settingsJson) await p.evaluate(s => {
-    const S = window.scoreFollow.project.settings; Object.assign(S, JSON.parse(s));
-    window.scoreFollow.renderer.invalidate();
+    const S = window.barline.project.settings; Object.assign(S, JSON.parse(s));
+    window.barline.renderer.invalidate();
   }, settingsJson);
-  await p.evaluate(() => window.scoreFollow.seek(40));
+  await p.evaluate(() => window.barline.seek(40));
   await p.waitForTimeout(300);
   await p.screenshot({ path: out + '-editor.png' });
 
-  if (seconds) await p.evaluate(sec => { window.scoreFollow.project.endTime = Math.min(window.scoreFollow.project.endTime, sec); }, +seconds);
+  if (seconds) await p.evaluate(sec => { window.barline.project.endTime = Math.min(window.barline.project.endTime, sec); }, +seconds);
   const t0 = Date.now();
   if (process.env.STREAM) {
     await p.click('#bExport');

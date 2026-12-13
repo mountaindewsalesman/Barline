@@ -13,7 +13,7 @@ let score = null;            // symbolic score from MusicXML / MIDI
 let audioBuffer = null, peaks = null;
 const renderer = new Renderer(project);
 let curTime = 0, playing = false, selEvent = -1, curPage = 0;
-window.scoreFollow = { project, get score() { return score; }, renderer, seek: t => seek(t) }; // for debugging / automation
+window.barline = { project, get score() { return score; }, renderer, seek: t => seek(t) }; // for debugging / automation
 
 function status(msg) { $('status').textContent = msg; }
 const fmt = t => { t = Math.max(0, t); const m = Math.floor(t / 60); return `${m}:${(t - m * 60).toFixed(2).padStart(5, '0')}`; };
@@ -584,16 +584,16 @@ $('bCancel').onclick = () => abortCtl && abortCtl.abort();
 // ------------------------------------------------------------------ project save / load
 $('bSave').onclick = async () => {
   const pages = project.pages.map(p => ({ name: p.name, data: p.canvas.toDataURL('image/png') }));
-  const data = { app: 'scorefollow', version: 1, settings: S, systems: project.systems, measures: project.measures, events: project.events, endTime: project.endTime, score, pages };
+  const data = { app: 'barline', version: 1, settings: S, systems: project.systems, measures: project.measures, events: project.events, endTime: project.endTime, score, pages };
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: 'application/json' }));
-  a.download = 'project.scorefollow.json'; a.click();
+  a.download = 'project.barline.json'; a.click();
 };
 $('fProject').onchange = async e => {
   const f = e.target.files[0]; if (!f) return;
   try {
     const data = JSON.parse(await f.text());
-    if (data.app !== 'scorefollow') throw new Error('Not a Score Follow project');
+    if (data.app !== 'barline' && data.app !== 'scorefollow') throw new Error('Not a Barline project');
     project.pages = await Promise.all(data.pages.map(async p => {
       const img = new Image(); img.src = p.data; await img.decode();
       const canvas = document.createElement('canvas'); canvas.width = img.width; canvas.height = img.height;
