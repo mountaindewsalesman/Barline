@@ -10,7 +10,7 @@ export async function loadScoreFiles(files, onProgress = () => {}) {
   const pages = [];
   for (const file of files) {
     if (file.type === 'application/pdf' || /\.pdf$/i.test(file.name)) {
-      const pdf = await pdfjs.getDocument({
+      const pdf = await pdfjs.getDocument({ fontExtraProperties: true, // keeps font names (the music font is told by name)
         data: new Uint8Array(await file.arrayBuffer()),
         // decoders for scanned PDFs (JBIG2/CCITT, JPEG 2000), colour profiles and non-embedded fonts
         wasmUrl: new URL('../vendor/pdfjs/wasm/', import.meta.url).href,

@@ -316,6 +316,20 @@ function drawPage() {
 $('pageZoom').oninput = drawPage;
 $('bPrevPage').onclick = () => { curPage = Math.max(0, curPage - 1); drawPage(); };
 $('bNextPage').onclick = () => { curPage = Math.min(project.pages.length - 1, curPage + 1); drawPage(); };
+// drop a page that is not part of the music to follow (title page, parts printed after the score…)
+$('bDelPage').onclick = () => {
+  if (!project.pages.length) return;
+  const p = curPage;
+  if (!confirm(`Remove page ${p + 1} (${project.pages[p].name}) from the project? Its systems, measures and timing markers are removed too, and this cannot be undone.`)) return;
+  project.pages.splice(p, 1);
+  project.systems.forEach(s => { if (s.page === p) s._del = true; else if (s.page > p) s.page--; });
+  reindex();
+  undoStack.length = 0; redoStack.length = 0;
+  curPage = Math.max(0, Math.min(p, project.pages.length - 1));
+  if (score && score.source === 'pdf') score = project.pages.length ? pdfScore() : null;
+  status(`Removed page ${p + 1}.`);
+  changed();
+};
 new ResizeObserver(() => drawPage()).observe($('pageScroll'));
 
 const tool = () => document.querySelector('input[name=tool]:checked').value;

@@ -55,8 +55,9 @@ The aligner needs the notes. In order of preference:
   Barline reads both straight from the PDF (no image recognition needed): noteheads,
   clefs, key signatures, accidentals, rests, repeats and voltas give pitches and rhythms per measure. On seven MuseScore piano
   scores (Bach to Liszt) it found the exact measure count on six and 93–99% of pitches correctly; alignment from the PDF
-  alone is within 0.25 s for 88–100% of measures on those six. Sibelius PDFs use the older Opus font; that
-  mapping is included but not yet tested on a real Sibelius export. Scans and PDFs whose fonts can't be read need one of
+  alone is within 0.25 s for 88–100% of measures on those six. Sibelius PDFs (Helsinki/Opus fonts) are read too
+  (tested on a Sibelius 2026 chamber score). If the PDF also contains the parts, remove those pages (*Remove page*) so that only
+  the score is followed. Scans and PDFs whose fonts can't be read need one of
   the options below.
 * **Existing MusicXML/MIDI** of the same edition (MuseScore, IMSLP, OpenScore, publisher files). If it comes from a
   different edition, the system breaks won't match. Auto-align still works if the measure counts match, so fix barlines by hand.

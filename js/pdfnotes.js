@@ -36,13 +36,18 @@ const LEGACY = new Map([
   [0x77, ['head', 'whole']],                                 // w
   [0x23, ['acc', 1]], [0x62, ['acc', -1]], [0x6E, ['acc', 0]],
   [0xDC, ['acc', 2]], [0x2039, ['acc', 2]], [0xBA, ['acc', -2]],
+  // rests: ∑ whole (bar), Ó half, Œ quarter, ‰ eighth, ≈ 16th, ® 32nd
+  [0x2211, ['rest']], [0xD3, ['rest']], [0x152, ['rest']], [0x2030, ['rest']], [0x2248, ['rest']], [0xAE, ['rest']],
+  [0x55, ['fermata']], [0x75, ['fermata']],                  // U above, u below
+  ...[...Array(10).keys()].map(d => [0x30 + d, ['digit', d]]),
+  [0x63, ['timeC', 4]], [0x43, ['timeC', 2]],                // c common time, C cut time
 ]);
 const MUSIC_FONT = /opus|helsinki|inkpen|reprise|norfolk|pori|maestro|petrucci|engraver|jazz|sonata|broadway|tamburo|lelandia|november|bravura|leland|petaluma|emmentaler|mscore|gonville|musejazz|finale|sebastian|ashmusic|golden age|legacy/i;
 
 function lookup(g) {
   const ch = g.ch >= 0xF000 && g.ch <= 0xF0FF ? g.ch - 0xF000 : g.ch;
   if (ch >= 0xE000 && ch <= 0xF8FF) return SMUFL.get(ch) || null;
-  if (MUSIC_FONT.test(g.font)) return LEGACY.get(ch) || null;
+  if (MUSIC_FONT.test(g.font) && !/text|special/i.test(g.font)) return LEGACY.get(ch) || null; // "… Text" fonts hold dynamics and words, "… Special" brackets and lines
   return null;
 }
 
@@ -99,9 +104,11 @@ export function scoreFromPdfGlyphs(pages, systems, measures) {
   const offset = circularMean(frac);
   const onGrid = frac.filter(f => Math.abs(wrapHalf(f - offset)) < 0.25).length / frac.length;
   if (onGrid < 0.7) return null; // not noteheads after all
-  // grace notes are drawn smaller
-  const sizes = heads.map(h => h.size).sort((a, b) => a - b), medSize = sizes[sizes.length >> 1];
-  heads = heads.filter(h => h.size > medSize * 0.85);
+  // grace notes are drawn smaller (than other notes on a staff of the same size: piano or cue staves
+  // can be printed larger or smaller than the rest of the score)
+  const rel = h => h.size / staffSpace(systems[h.si].staves[h.staff]);
+  const sizes = heads.map(rel).sort((a, b) => a - b), medSize = sizes[sizes.length >> 1];
+  heads = heads.filter(h => rel(h) > medSize * 0.85);
   // In SMuFL a G clef's origin is on the G line (step 2) and an F clef's on the F line (step 6). If the
   // clefs of a staff say the staff sits a whole number of lines away from where layout analysis put
   // it (a beam or ledger line taken for a staff line), shift that staff's steps accordingly.
@@ -142,8 +149,15 @@ export function scoreFromPdfGlyphs(pages, systems, measures) {
         for (const i of arr) {
           if (i.x <= c0.x || (firstHead && i.x >= firstHead.x - sp * 0.5)) continue;
           if (i.kind !== 'acc' || i.x - x > sp * 4.5 || (run.length && i.a !== run[0].a)) break;
-          if (i.a === 1 || i.a === -1) { run.push(i); x = i.x; i.keySig = true; } else break;
+          if (i.a !== 1 && i.a !== -1) break;
+          // an accidental with a note of its pitch right after it belongs to that note
+          if (arr.some(h => h.kind === 'head' && h.step === i.step && h.x > i.x && h.x - i.x < sp * 2)) break;
+          // key signatures follow a fixed order: sharps F C G D A E B, flats B E A D G C F
+          const letter = (((clefBase(clefs[0]) + i.step) % 7) + 7) % 7;
+          if (letter !== (i.a > 0 ? SHARP_ORDER : FLAT_ORDER)[run.length]) break;
+          run.push(i); x = i.x;
         }
+        run.forEach(i => { i.keySig = true; });
         key = run.length ? run.length * run[0].a : 0;
       }
       keyOf.set(si + ':' + k, key); lastKey[k] = key;
