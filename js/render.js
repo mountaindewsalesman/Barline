@@ -9,7 +9,7 @@ export const DEFAULT_SETTINGS = {
   lines: 'auto',            // 'auto' | number of systems visible at once
   lineMode: 'staggered',    // 'staggered' (half-page turns) | 'paged' | 'rolling'
   margin: 0.04,             // fraction of the frame kept free on each side
-  padding: 1.0,             // vertical crop padding around systems (1 = halfway to the neighbour)
+  padding: 1.0,             // margin around a system's printed marks, in staff spaces
   cursor: 'both',           // 'bar' | 'box' | 'both' | 'none'
   cursorColor: '#e0245e', cursorWidth: 4,
   boxColor: 'rgba(255, 200, 0, 0.25)',
@@ -57,6 +57,52 @@ export function computeVisits(project) {
   return visits;
 }
 
+// Dark-pixel mask of a page, computed once per canvas.
+const inkMasks = new WeakMap();
+function inkMask(canvas) {
+  let m = inkMasks.get(canvas);
+  if (!m) {
+    const w = canvas.width, h = canvas.height, d = canvas.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, w, h).data;
+    const dark = new Uint8Array(w * h);
+    for (let i = 0; i < w * h; i++) dark[i] = d[i * 4] * 0.3 + d[i * 4 + 1] * 0.59 + d[i * 4 + 2] * 0.11 < 160 && d[i * 4 + 3] > 128 ? 1 : 0;
+    m = { w, h, dark }; inkMasks.set(canvas, m);
+  }
+  return m;
+}
+const rowInk = (m, y, xa, xb) => { let n = 0; const o = y * m.w; for (let x = xa; x < xb; x++) n += m.dark[o + x]; return n; };
+
+// Vertical extent of what belongs to a system: everything printed above and below its staves (high
+// and low notes with their stems and ledger lines, slurs, dynamics, tempo and expression marks) up to
+// the first clear white band, and never past the emptiest band between it and the next system.
+const extentCache = new WeakMap();
+function systemExtent(project, s, prev, next) {
+  const canvas = project.pages[s.page].canvas, key = [s.x0, s.x1, s.y0, s.y1, prev && prev.y1, next && next.y0].join();
+  let c = extentCache.get(s); if (c && c.key === key && c.canvas === canvas) return c;
+  const m = inkMask(canvas), sp = s.space || 10;
+  const xa = Math.max(0, Math.round(s.x0)), xb = Math.min(m.w, Math.round(s.x1));
+  const thr = Math.max(2, (xb - xa) * 0.001); // ignore specks
+  const ink = y => rowInk(m, y, xa, xb) >= thr;
+  // the split between two systems: middle of the longest blank run, else the row with least ink
+  const split = (ya, yb) => {
+    ya = Math.max(0, Math.round(ya)); yb = Math.min(m.h - 1, Math.round(yb));
+    let best = null, run = 0, bestRun = 0, minInk = Infinity, minY = (ya + yb) >> 1;
+    for (let y = ya; y <= yb; y++) {
+      const n = rowInk(m, y, xa, xb);
+      if (n < thr) { run++; if (run > bestRun) { bestRun = run; best = y - (run >> 1); } } else run = 0;
+      if (n < minInk || (n === minInk && Math.abs(y - (ya + yb) / 2) < Math.abs(minY - (ya + yb) / 2))) { minInk = n; minY = y; }
+    }
+    return bestRun > 0 ? best : minY;
+  };
+  const lim0 = prev ? split(prev.y1, s.y0) : 0, lim1 = next ? split(s.y1, next.y0) : m.h - 1;
+  const maxGap = sp * 3;
+  let top = Math.round(s.y0), gap = 0;
+  for (let y = Math.round(s.y0) - 1; y >= lim0; y--) { if (ink(y)) { top = y; gap = 0; } else if (++gap > maxGap) break; }
+  let bot = Math.round(s.y1); gap = 0;
+  for (let y = Math.round(s.y1) + 1; y <= lim1; y++) { if (ink(y)) { bot = y; gap = 0; } else if (++gap > maxGap) break; }
+  c = { key, canvas, top, bot, lim0, lim1 }; extentCache.set(s, c);
+  return c;
+}
+
 export function cropRect(project, si) {
   const s = project.systems[si];
   const pad = project.settings.padding;
@@ -64,11 +110,10 @@ export function cropRect(project, si) {
   const prev = same.filter(o => o.y1 <= s.y0).sort((a, b) => b.y1 - a.y1)[0];
   const next = same.filter(o => o.y0 >= s.y1).sort((a, b) => a.y0 - b.y0)[0];
   const sp = s.space || 10;
-  const def = Math.max(sp * 4, Math.min((s.y1 - s.y0) * 0.3, sp * 7));
-  const top = prev ? (s.y0 - prev.y1) / 2 : def;
-  const bot = next ? (next.y0 - s.y1) / 2 : def;
   const page = project.pages[s.page].canvas;
-  const y0 = Math.max(0, s.y0 - Math.min(top, def * 2) * pad), y1 = Math.min(page.height, s.y1 + Math.min(bot, def * 2) * pad);
+  const e = systemExtent(project, s, prev, next);
+  // a margin of `padding` staff spaces around the ink, within the split to the neighbours
+  const y0 = Math.max(e.lim0, e.top - sp * pad), y1 = Math.min(e.lim1, e.bot + sp * pad);
   const x0 = Math.max(0, s.x0 - sp * 1.5), x1 = Math.min(page.width, s.x1 + sp * 1.5);
   return { x0, y0, x1, y1, w: x1 - x0, h: y1 - y0 };
 }

@@ -462,6 +462,14 @@ export function analyzePage(canvas, opts = {}) {
       };
       cands = cands.filter(c => !sysHeads.some(hd => !hd.rest && (Math.abs(c - hd.x) < space * 0.3 || Math.abs(c - hd.x - hd.w) < space * 0.3) && reaches(c, hd)));
     }
+    const noteAfter = xa => ownHeads[si].some(hd => hd.x > xa && hd.x < x1);
+    // is there a line through every staff at the right end of the system (a closing or final barline)?
+    const closedAtEnd = () => {
+      for (let x = Math.max(0, Math.round(x1 - space * 1.5)); x <= Math.min(w - 1, Math.round(x1 + space * 0.5)); x++) {
+        if (sts.every(st => { const a = Math.round(st.top) + 1, b = Math.round(st.bottom) - 1; let n = 0; for (let y = a; y <= b; y++) n += faint(x, y) ? 1 : 0; return n >= (b - a + 1) * 0.97; })) return true;
+      }
+      return false;
+    };
     // merge double / repeat barlines; drop the system's opening line
     // (one staff's extent can run into a bracket drawn close to it, so locate the opening line from
     // the median staff start)
@@ -474,6 +482,10 @@ export function analyzePage(canvas, opts = {}) {
     }
     // the closing barline is the system end
     if (merged.length && x1 - merged[merged.length - 1] < space * 1.6) merged.pop();
+    // A courtesy key or time signature at the end of a line follows the last barline, and the staff
+    // lines run on past it with no closing barline. A short stretch after the last barline that is
+    // not closed by a barline is that courtesy signature, not a bar.
+    else if (!globalThis.SF_NOCOURTESY && merged.length && x1 - merged[merged.length - 1] < space * 9 && !closedAtEnd() && !(opts.heads && opts.heads.length && noteAfter(merged[merged.length - 1]))) merged.pop();
     // a start-repeat sign right after the clef and key signature is not the end of a bar: with known
     // noteheads, drop a first "barline" that has no note before it
     const noteIn = (a, b) => ownHeads[si].some(hd => hd.x > a && hd.x < b);

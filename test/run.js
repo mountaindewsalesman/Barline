@@ -44,7 +44,7 @@ function report(r, truth) {
   if (process.env.RF) await p.addInitScript(`window.__rf = ${process.env.RF}`);
   if (process.env.BL) await p.addInitScript(`window.__bl = ${process.env.BL}`);
   if (process.env.BC) await p.addInitScript(`window.__bc = ${process.env.BC}`);
-  await p.goto('http://localhost:8765/test/harness.html'); await p.waitForFunction('window.ready');
+  await p.goto('http://localhost:8765/test/harness.html'); await p.waitForFunction('window.ready'); if (process.env.NOVEC) await p.evaluate(() => { window.NOVEC = true; }); // NOVEC=1: image detection only
   const [cmd, ...args] = process.argv.slice(2);
   try {
     if (cmd === 'align') {
