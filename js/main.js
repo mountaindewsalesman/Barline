@@ -14,7 +14,9 @@ let score = null;            // symbolic score from MusicXML / MIDI
 let audioBuffer = null, peaks = null;
 const renderer = new Renderer(project);
 let curTime = 0, playing = false, selEvent = -1, curPage = 0, selLayout = -1;
-window.barline = { project, get score() { return score; }, renderer, seek: t => seek(t) }; // for debugging / automation
+// selected timing markers (indices into project.events); selEvent is the one shown in the inspector
+let selSet = new Set();
+window.barline = { project, get score() { return score; }, renderer, seek: t => seek(t), get tl() { return tl; }, get selSet() { return selSet; } }; // for debugging / automation
 
 function status(msg) { $('status').textContent = msg; }
 const fmt = t => { t = Math.max(0, t); const m = Math.floor(t / 60); return `${m}:${(t - m * 60).toFixed(2).padStart(5, '0')}`; };
@@ -25,7 +27,7 @@ const duration = () => project.endTime || (audioBuffer ? audioBuffer.duration : 
 const undoStack = [], redoStack = [];
 const snapshot = () => JSON.stringify({ s: project.systems, m: project.measures, e: project.events, l: project.layouts });
 function pushUndo() { undoStack.push(snapshot()); if (undoStack.length > 200) undoStack.shift(); redoStack.length = 0; }
-function restore(snap) { const o = JSON.parse(snap); project.systems = o.s; project.measures = o.m; project.events = o.e; project.layouts = o.l || []; changed(); }
+function restore(snap) { const o = JSON.parse(snap); project.systems = o.s; project.measures = o.m; project.events = o.e; project.layouts = o.l || []; selSet = new Set(); selEvent = -1; changed(); }
 function undo() { if (!undoStack.length) return; redoStack.push(snapshot()); restore(undoStack.pop()); }
 function redo() { if (!redoStack.length) return; undoStack.push(snapshot()); restore(redoStack.pop()); }
 
@@ -48,6 +50,8 @@ function changed() {
   // notes read from the PDF follow the measures: rebuild them when barlines were added or removed
   if (score && score.source === 'pdf' && score.measures.length !== project.measures.length) score = pdfScore() || score;
   if (selEvent >= project.events.length) selEvent = -1;
+  selSet = new Set([...selSet].filter(k => k < project.events.length));
+  if (selEvent >= 0 && !selSet.size) selSet.add(selEvent);
   renderer.invalidate();
   updateStats(); drawPage(); drawTimeline(); drawPreview(); updateInspector();
 }
@@ -223,7 +227,7 @@ $('bAddLayout').onclick = () => {
   pushUndo();
   project.layouts.push({ t: curTime, lines: 'auto', columns: 'auto' });
   project.layouts.sort((a, b) => a.t - b.t);
-  selLayout = project.layouts.findIndex(L => L.t === curTime); selEvent = -1;
+  selLayout = project.layouts.findIndex(L => L.t === curTime); selEvent = -1; selSet = new Set();
   status('Layout marker added at the playhead: choose lines and columns in the Timing panel; drag its flag in the ruler to move it.');
   changed();
 };
@@ -240,7 +244,7 @@ function updateInspector() {
   $('evInspector').classList.toggle('hidden', !has);
   if (!has) return;
   const e = project.events[selEvent];
-  $('evIdx').textContent = `${selEvent + 1} of ${project.events.length}`;
+  $('evIdx').textContent = `${selEvent + 1} of ${project.events.length}` + (selSet.size > 1 ? ` · ${selSet.size} selected` : '');
   if (document.activeElement !== $('evMeasure')) $('evMeasure').value = e.measure + 1;
   if (document.activeElement !== $('evTime')) $('evTime').value = e.t.toFixed(3);
 }
@@ -251,7 +255,7 @@ $('evMeasure').onchange = () => {
 };
 $('evTime').onchange = () => {
   const v = parseFloat($('evTime').value); if (selEvent < 0 || isNaN(v)) return;
-  pushUndo(); const e = project.events[selEvent]; e.t = v; changed(); selEvent = project.events.indexOf(e); changed();
+  pushUndo(); const e = project.events[selEvent]; e.t = v; changed(); selEvent = project.events.indexOf(e); selSet = new Set([selEvent]); changed();
 };
 
 // ------------------------------------------------------------------ settings
@@ -440,7 +444,7 @@ pc.addEventListener('mousedown', ev => {
   if (h.type === 'measure') {
     // seek to this measure (cycle through repeated occurrences)
     const occ = project.events.map((e, k) => ({ e, k })).filter(o => o.e.measure === h.mi);
-    if (occ.length) { const nxt = occ.find(o => o.e.t > curTime + 0.01) || occ[0]; selEvent = nxt.k; seek(nxt.e.t); }
+    if (occ.length) { const nxt = occ.find(o => o.e.t > curTime + 0.01) || occ[0]; selEvent = nxt.k; selSet = new Set([nxt.k]); seek(nxt.e.t); }
   }
 });
 pc.addEventListener('dblclick', ev => {
@@ -522,7 +526,7 @@ function drawTimeline() {
   const sysStart = new Set(visits.map(v => v.firstEvent));
   project.events.forEach((e, k) => {
     const x = Math.round(tx(e.t)) + 0.5; if (x < -40 || x > W + 40) return;
-    const sel = k === selEvent, sysChange = sysStart.has(k);
+    const sel = k === selEvent || selSet.has(k), sysChange = sysStart.has(k);
     c.strokeStyle = sel ? '#ffffff' : sysChange ? '#ff9f2e' : '#36c06e'; c.lineWidth = sel ? 2 : sysChange ? 2 : 1;
     c.beginPath(); c.moveTo(x, RULER); c.lineTo(x, H); c.stroke();
     if (sysChange || tl.pps * ((project.events[k + 1]?.t ?? e.t + 1) - e.t) > 18 || sel) {
@@ -539,6 +543,7 @@ function drawTimeline() {
     const txt = layoutLabel(L); c.font = 'bold 10px sans-serif'; const tw = c.measureText(txt).width;
     c.fillRect(x, 1, tw + 8, RULER - 2); c.fillStyle = '#121419'; c.fillText(txt, x + 4, RULER - 5);
   });
+  if (tl.drag && tl.drag.type === 'band') { c.fillStyle = 'rgba(255,255,255,0.12)'; c.fillRect(Math.min(tl.drag.x0, tl.drag.x1), RULER, Math.abs(tl.drag.x1 - tl.drag.x0), H - RULER); }
   // playhead
   const px = tx(curTime); c.fillStyle = '#e0245e'; c.fillRect(px - 1, 0, 2, H);
   $('timeLabel').textContent = fmt(curTime);
@@ -558,13 +563,27 @@ tc.addEventListener('mousedown', ev => {
   const r = tc.getBoundingClientRect(), x = ev.clientX - r.left, y = ev.clientY - r.top;
   if (y < RULER) {
     const li = layoutAt(x);
-    if (li >= 0) { selLayout = li; selEvent = -1; tl.drag = { type: 'layout', i: li, moved: false }; updateInspector(); drawTimeline(); return; }
+    if (li >= 0) { selLayout = li; selEvent = -1; selSet = new Set(); tl.drag = { type: 'layout', i: li, moved: false }; updateInspector(); drawTimeline(); return; }
     tl.drag = { type: 'pan', x, t0: tl.t0 }; return;
   }
   selLayout = -1;
   const k = markerAt(x);
-  if (k >= 0) { selEvent = k; tl.drag = { type: 'marker', k, moved: false }; updateInspector(); drawTimeline(); return; }
-  selEvent = -1; updateInspector();
+  if (k >= 0) {
+    if (ev.ctrlKey || ev.metaKey) { // toggle
+      if (selSet.has(k)) { selSet.delete(k); if (selEvent === k) selEvent = selSet.size ? [...selSet][0] : -1; updateInspector(); drawTimeline(); return; }
+      selSet.add(k);
+    } else if (ev.shiftKey && selEvent >= 0) { // range from the current marker
+      for (let i = Math.min(selEvent, k); i <= Math.max(selEvent, k); i++) selSet.add(i);
+    } else if (!selSet.has(k)) selSet = new Set([k]);
+    selEvent = k;
+    const ks = [...selSet].sort((a, b) => a - b);
+    // Alt on the first or last selected marker stretches the selection about its other end
+    const stretch = ev.altKey && ks.length > 1 && (k === ks[0] || k === ks[ks.length - 1]);
+    tl.drag = { type: 'marker', k, ks, t0: ks.map(i => project.events[i].t), x0: x, stretch, moved: false };
+    updateInspector(); drawTimeline(); return;
+  }
+  if (ev.shiftKey) { tl.drag = { type: 'band', x0: x, x1: x, base: new Set(selSet) }; return; } // box select
+  selEvent = -1; selSet = new Set(); updateInspector();
   tl.drag = { type: 'seek' }; seek(tt(x));
 });
 window.addEventListener('mousemove', ev => {
@@ -578,14 +597,35 @@ window.addEventListener('mousemove', ev => {
     renderer.invalidate(); drawTimeline(); drawPreview(); updateInspector();
   }
   else if (tl.drag.type === 'marker') {
-    if (!tl.drag.moved) { pushUndo(); tl.drag.moved = true; }
-    const k = tl.drag.k, ev2 = project.events;
-    const lo = k > 0 ? ev2[k - 1].t + 0.01 : 0, hi = k + 1 < ev2.length ? ev2[k + 1].t - 0.01 : Infinity;
-    ev2[k].t = Math.min(hi, Math.max(lo, tt(x)));
+    const d = tl.drag, E = project.events;
+    if (!d.moved) { if (Math.abs(x - d.x0) < 2) return; pushUndo(); d.moved = true; }
+    const sel = new Set(d.ks), base = new Map(d.ks.map((i, j) => [i, d.t0[j]]));
+    // markers may not pass the unselected markers next to them
+    const lo = i => (i > 0 && !sel.has(i - 1) ? E[i - 1].t + 0.01 : i === 0 ? 0 : -Infinity);
+    const hi = i => (i + 1 < E.length && !sel.has(i + 1) ? E[i + 1].t - 0.01 : Infinity);
+    if (d.stretch) {
+      // the other end stays put; markers in between scale with the dragged one
+      const first = d.ks[0], last = d.ks[d.ks.length - 1], anchor = d.k === first ? base.get(last) : base.get(first);
+      const span = base.get(d.k) - anchor, target = Math.min(hi(d.k), Math.max(lo(d.k), tt(x)));
+      let f = span ? (target - anchor) / span : 1; f = Math.max(0.05, f);
+      for (const i of d.ks) E[i].t = anchor + (base.get(i) - anchor) * f;
+    } else {
+      let dt = tt(x) - tt(d.x0), dlo = -Infinity, dhi = Infinity;
+      for (const i of d.ks) { dlo = Math.max(dlo, lo(i) - base.get(i)); dhi = Math.min(dhi, hi(i) - base.get(i)); }
+      dt = Math.min(dhi, Math.max(dlo, dt));
+      for (const i of d.ks) E[i].t = base.get(i) + dt;
+    }
     renderer.invalidate(); drawTimeline(); drawPreview(); updateInspector();
   }
+  else if (tl.drag.type === 'band') {
+    const d = tl.drag; d.x1 = x;
+    const a = tt(Math.min(d.x0, d.x1)), b = tt(Math.max(d.x0, d.x1));
+    selSet = new Set(d.base); project.events.forEach((e, i) => { if (e.t >= a && e.t <= b) selSet.add(i); });
+    if (selSet.size && (selEvent < 0 || !selSet.has(selEvent))) selEvent = Math.min(...selSet);
+    updateInspector(); drawTimeline();
+  }
 });
-window.addEventListener('mouseup', () => { if (tl.drag && (tl.drag.type === 'marker' || tl.drag.type === 'layout') && tl.drag.moved) changed(); tl.drag = null; });
+window.addEventListener('mouseup', () => { const d = tl.drag; tl.drag = null; if (d && (d.type === 'marker' || d.type === 'layout') && d.moved) changed(); else if (d && d.type === 'band') drawTimeline(); });
 tc.addEventListener('wheel', ev => {
   ev.preventDefault();
   const r = tc.getBoundingClientRect(), x = ev.clientX - r.left;
@@ -665,10 +705,24 @@ window.addEventListener('keydown', ev => {
   if (k === ' ') { ev.preventDefault(); playing ? stop() : play(); }
   else if (k === 'm' || k === 'M') tap(false);
   else if (k === 's' || k === 'S') tap(true);
-  else if ((k === 'Delete' || k === 'Backspace') && selEvent >= 0) { pushUndo(); project.events.splice(selEvent, 1); selEvent = -1; changed(); }
-  else if ((k === 'ArrowLeft' || k === 'ArrowRight') && selEvent >= 0) {
+  else if ((k === 'Delete' || k === 'Backspace') && selSet.size) {
+    pushUndo(); project.events = project.events.filter((_, i) => !selSet.has(i)); selSet = new Set(); selEvent = -1; changed();
+  }
+  else if ((k === 'ArrowLeft' || k === 'ArrowRight') && selSet.size) {
+    // nudge the selection; it does not pass the markers around it
     ev.preventDefault(); pushUndo();
-    const e = project.events[selEvent]; e.t = Math.max(0, e.t + (k === 'ArrowLeft' ? -1 : 1) * (ev.shiftKey ? 0.1 : 0.02)); changed(); selEvent = project.events.indexOf(e); changed();
+    const E = project.events, ks = [...selSet].sort((a, b) => a - b), sel = selSet;
+    let dt = (k === 'ArrowLeft' ? -1 : 1) * (ev.shiftKey ? 0.1 : 0.02);
+    for (const i of ks) {
+      if (i > 0 && !sel.has(i - 1)) dt = Math.max(dt, E[i - 1].t + 0.01 - E[i].t); else if (i === 0) dt = Math.max(dt, -E[i].t);
+      if (i + 1 < E.length && !sel.has(i + 1)) dt = Math.min(dt, E[i + 1].t - 0.01 - E[i].t);
+    }
+    for (const i of ks) E[i].t += dt;
+    changed();
+  }
+  else if (k === 'Escape' && selSet.size) { selSet = new Set(); selEvent = -1; updateInspector(); drawTimeline(); }
+  else if ((ev.ctrlKey || ev.metaKey) && (k === 'a' || k === 'A') && project.events.length) {
+    ev.preventDefault(); selSet = new Set(project.events.map((_, i) => i)); selEvent = 0; updateInspector(); drawTimeline();
   }
   else if ((ev.ctrlKey || ev.metaKey) && (k === 'z' || k === 'Z')) { ev.preventDefault(); ev.shiftKey ? redo() : undo(); }
   else if ((ev.ctrlKey || ev.metaKey) && (k === 'y' || k === 'Y')) { ev.preventDefault(); redo(); }

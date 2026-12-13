@@ -29,7 +29,11 @@ audio ─────────────────► chroma + onsets ─
      the measures in between are spread over the system automatically.
    * **Spread evenly** as a rough start, then fix markers.
    The timeline shows one marker per measure (orange = a new line starts). Drag markers, edit the selected one
-   (measure number, time), press Del to delete, use ←/→ to nudge, and Ctrl+Z to undo. Repeats are handled by
+   (measure number, time), press Del to delete, use ←/→ to nudge, and Ctrl+Z to undo.
+   To fix a run of markers that are off by the same amount, select them together: Shift-drag on empty timeline
+   (box select), Ctrl/⌘-click to toggle one, Shift-click for a range, Ctrl/⌘-A for all. Dragging any selected marker
+   moves them all; Alt-drag on the first or last one stretches the selection about the other end. ←/→ and Del act on the
+   whole selection, Esc clears it. Selected markers never pass the unselected markers on either side. Repeats are handled by
    pointing markers at the measure that is played (auto-align unfolds repeats, voltas and D.C./D.S. from the MusicXML).
 3. **Video**: pick the output format (16:9, 9:16, 1:1, 4:3, 21:9, custom) and a style:
    * **Lines**: systems shown a screen at a time. With *Lines: auto*, each screen holds as many upcoming systems as fit
