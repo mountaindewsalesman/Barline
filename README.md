@@ -32,9 +32,16 @@ audio ─────────────────► chroma + onsets ─
    (measure number, time), press Del to delete, use ←/→ to nudge, and Ctrl+Z to undo. Repeats are handled by
    pointing markers at the measure that is played (auto-align unfolds repeats, voltas and D.C./D.S. from the MusicXML).
 3. **Video**: pick the output format (16:9, 9:16, 1:1, 4:3, 21:9, custom) and a style:
-   * **Lines**: N systems at once (*auto* fits as many full-width systems as the aspect ratio allows).
+   * **Lines**: systems shown a screen at a time. With *Lines: auto*, each screen holds as many upcoming systems as fit
+     without making any of them noticeably smaller, side by side when they are tall. A quartet passage may then show 3
+     lines and a full-orchestra passage 2 side by side. *Columns* forces lines side by side. For a different layout in
+     one passage, press **＋ Layout** in the timeline at that point and choose lines and columns in the Timing panel. The
+     flag in the ruler can be dragged, and every flag starts a new screen.
      *staggered* = half-page turns (the line that just finished is replaced while you play the next one),
-     *paged* = the whole block turns at once, *rolling* = lines scroll up smoothly.
+     *paged* = the whole screen turns at once, *rolling* = lines scroll up smoothly (single column).
+   * **Crop**: each line is cropped to everything printed with it (notes far above or below, slurs, dynamics, tempo
+     marks) up to a white gap of *Crop gap* staff spaces. With the **Crop** tool in the page view, drag a line's top or
+     bottom edge to set its crop by hand; double-click the line to return to the automatic crop.
    * **Horizontal scroll**: all systems stitched into one strip with a fixed playhead.
      *Constant speed* stretches each measure to its duration, so the music moves at an even pace.
    * Cursor: bar, measure box, both or none; colours; crop padding.

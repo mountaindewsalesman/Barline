@@ -10,6 +10,8 @@ export const DEFAULT_SETTINGS = {
   lineMode: 'staggered',    // 'staggered' (half-page turns) | 'paged' | 'rolling'
   margin: 0.04,             // fraction of the frame kept free on each side
   padding: 1.0,             // margin around a system's printed marks, in staff spaces
+  cropGap: 3,               // white space (staff spaces) that ends a system's marks above/below it
+  columns: 'auto',          // 'auto' | number of lines side by side (tall orchestral systems)
   cursor: 'both',           // 'bar' | 'box' | 'both' | 'none'
   cursorColor: '#e0245e', cursorWidth: 4,
   boxColor: 'rgba(255, 200, 0, 0.25)',
@@ -76,7 +78,8 @@ const rowInk = (m, y, xa, xb) => { let n = 0; const o = y * m.w; for (let x = xa
 // the first clear white band, and never past the emptiest band between it and the next system.
 const extentCache = new WeakMap();
 function systemExtent(project, s, prev, next) {
-  const canvas = project.pages[s.page].canvas, key = [s.x0, s.x1, s.y0, s.y1, prev && prev.y1, next && next.y0].join();
+  const gapSp = project.settings.cropGap ?? 3;
+  const canvas = project.pages[s.page].canvas, key = [s.x0, s.x1, s.y0, s.y1, prev && prev.y1, next && next.y0, gapSp].join();
   let c = extentCache.get(s); if (c && c.key === key && c.canvas === canvas) return c;
   const m = inkMask(canvas), sp = s.space || 10;
   const xa = Math.max(0, Math.round(s.x0)), xb = Math.min(m.w, Math.round(s.x1));
@@ -94,7 +97,7 @@ function systemExtent(project, s, prev, next) {
     return bestRun > 0 ? best : minY;
   };
   const lim0 = prev ? split(prev.y1, s.y0) : 0, lim1 = next ? split(s.y1, next.y0) : m.h - 1;
-  const maxGap = sp * 3;
+  const maxGap = sp * gapSp;
   let top = Math.round(s.y0), gap = 0;
   for (let y = Math.round(s.y0) - 1; y >= lim0; y--) { if (ink(y)) { top = y; gap = 0; } else if (++gap > maxGap) break; }
   let bot = Math.round(s.y1); gap = 0;
@@ -113,19 +116,76 @@ export function cropRect(project, si) {
   const page = project.pages[s.page].canvas;
   const e = systemExtent(project, s, prev, next);
   // a margin of `padding` staff spaces around the ink, within the split to the neighbours
-  const y0 = Math.max(e.lim0, e.top - sp * pad), y1 = Math.min(e.lim1, e.bot + sp * pad);
+  let y0 = Math.max(e.lim0, e.top - sp * pad), y1 = Math.min(e.lim1, e.bot + sp * pad);
+  // edges set by hand in the page editor win
+  if (s.cropTop != null) y0 = Math.max(0, Math.min(s.cropTop, s.y0));
+  if (s.cropBot != null) y1 = Math.min(page.height, Math.max(s.cropBot, s.y1));
   const x0 = Math.max(0, s.x0 - sp * 1.5), x1 = Math.min(page.width, s.x1 + sp * 1.5);
   return { x0, y0, x1, y1, w: x1 - x0, h: y1 - y0 };
 }
 
-export function autoLines(project) {
+// Line mode shows the score as a sequence of "screens", each a grid of consecutive lines
+// (rows x cols, filled column by column like the pages of a book). The layout in force comes from
+// the settings (lines, columns: a number or 'auto') and from layout markers on the timeline
+// (project.layouts: [{t, lines, columns}]), each of which also starts a new screen.
+// Auto: a screen takes as many upcoming lines as fit without making any of them noticeably smaller
+// than it would be shown alone, side by side when they are tall, so the number of lines follows the
+// size of the systems (e.g. 3 lines for a quartet passage, 2 side by side for full orchestra).
+export function buildScreens(project, crops = project.systems.map((_, i) => cropRect(project, i)), visits = computeVisits(project)) {
   const S = project.settings;
-  if (S.lines !== 'auto') return Math.max(1, parseInt(S.lines, 10));
-  if (!project.systems.length) return 1;
-  const crops = project.systems.map((_, i) => cropRect(project, i));
-  const aspect = median(crops.map(c => c.h / c.w));
-  const n = Math.floor(((S.height / S.width) * (1 - 2 * S.margin)) / (aspect * (1 - 2 * S.margin)) + 0.15);
-  return Math.min(6, Math.max(1, n));
+  const W = S.width, H = S.height, mx = W * S.margin, my = H * S.margin, gut = W * S.margin;
+  const AW = W - 2 * mx, AH = H - 2 * my;
+  const grid = (items, r, c) => {
+    const slotW = (AW - gut * (c - 1)) / c, slotH = AH / r;
+    return { rows: r, cols: c, slotW, slotH, scale: Math.min(...items.map(it => Math.min(slotW / it.w, slotH / it.h))) };
+  };
+  const best = (items, cols, k = items.length) => {
+    let g = null;
+    for (const c of cols ? [cols] : [1, 2, 3]) {
+      if (c > k && !cols) continue;
+      const r = Math.ceil(k / c);
+      if (!cols && (r - 1) * c >= k) continue; // a whole empty column
+      const o = grid(items, r, c);
+      if (!g || o.scale > g.scale * 1.001) g = o;
+    }
+    return g;
+  };
+  const marks = (project.layouts || []).slice().sort((a, b) => a.t - b.t);
+  const specAt = t => { let sp = { lines: S.lines, columns: S.columns, mark: -1 }; marks.forEach((m, i) => { if (m.t <= t + 1e-6) sp = { lines: m.lines, columns: m.columns, mark: i }; }); return sp; };
+  const screens = [];
+  for (let i = 0; i < visits.length;) {
+    const spec = specAt(visits[i].start);
+    const cols = spec.columns !== 'auto' && spec.columns != null ? Math.max(1, parseInt(spec.columns, 10)) : 0;
+    const sameSeg = j => j < visits.length && specAt(visits[j].start).mark === spec.mark;
+    const items = [crops[visits[i].system]]; let j = i + 1, g;
+    if (spec.lines !== 'auto' && spec.lines != null) {
+      const n = Math.max(1, parseInt(spec.lines, 10));
+      while (items.length < n && sameSeg(j)) items.push(crops[visits[j++].system]);
+      g = best(items, cols, n); // keep the grid of n slots even if the segment ends early
+    } else {
+      const alone = it => best([it], 0).scale;
+      let minAlone = alone(items[0]);
+      while (items.length < 8 && sameSeg(j)) {
+        const it = crops[visits[j].system], cand = [...items, it], ma = Math.min(minAlone, alone(it));
+        if (best(cand, cols).scale < ma * 0.9) break;
+        items.push(it); minAlone = ma; j++;
+      }
+      g = best(items, cols);
+    }
+    screens.push({ first: i, last: j - 1, ...g, x0: mx, y0: my, gut });
+    i = j;
+  }
+  return screens;
+}
+// position of slot j of a screen
+const slotPos = (scr, j) => ({ x: scr.x0 + Math.floor(j / scr.rows) * (scr.slotW + scr.gut), y: scr.y0 + (j % scr.rows) * scr.slotH });
+
+// for the settings panel: "2-3 lines at a time, side by side"
+export function screenSummary(project) {
+  const sc = buildScreens(project);
+  if (!sc.length) return '';
+  const n = sc.map(s => s.last - s.first + 1), lo = Math.min(...n), hi = Math.max(...n), side = sc.some(s => s.cols > 1);
+  return `${lo === hi ? lo : lo + '–' + hi} line(s) at a time${side ? ', side by side where they are tall' : ''}`;
 }
 
 function median(a) { const s = [...a].sort((x, y) => x - y); return s[Math.floor(s.length / 2)] || 0; }
@@ -150,12 +210,8 @@ export class Renderer {
     const P = this.project, S = P.settings;
     const crops = P.systems.map((_, i) => cropRect(P, i));
     const visits = computeVisits(P);
-    const N = autoLines(P);
-    const W = S.width, H = S.height;
-    const mx = W * S.margin, my = H * S.margin;
-    const slotH = (H - 2 * my) / N;
-    const scale = Math.min((W - 2 * mx) / Math.max(1, pctl(crops.map(c => c.w), 0.95)), slotH / Math.max(1, pctl(crops.map(c => c.h), 0.9)));
-    this._cache = { crops, visits, N, mx, my, slotH, scale };
+    const screens = buildScreens(P, crops, visits);
+    this._cache = { crops, visits, screens };
     if (S.mode === 'scroll') this._cache.strip = this.buildStrip();
     return this._cache;
   }
@@ -200,29 +256,43 @@ export class Renderer {
 
   renderLines(ctx, t) {
     const P = this.project, S = P.settings;
-    const { visits, N, mx, my, slotH, scale, crops } = this._cache;
+    const { visits, screens, crops } = this._cache;
     const pos = scorePosition(P, t);
     let c = visits.findIndex(v => pos.k >= v.firstEvent && pos.k <= v.lastEvent);
     if (c < 0) c = 0;
-    const place = (vi, slotY) => {
+    let si = screens.findIndex(s => c >= s.first && c <= s.last); if (si < 0) si = 0;
+    const scr = screens[si], next = screens[si + 1];
+    // draw visit vi in slot j of screen sc (yOff: rolling animation)
+    const place = (sc, j, vi, yOff = 0) => {
       const v = visits[vi]; if (!v) return;
-      const cr = crops[v.system];
-      const s = Math.min(scale, (S.width - 2 * mx) / cr.w, slotH / cr.h);
-      const dx = (S.width - cr.w * s) / 2, dy = slotY + (slotH - cr.h * s) / 2;
+      const cr = crops[v.system], q = slotPos(sc, j);
+      const s = Math.min(sc.scale, sc.slotW / cr.w, sc.slotH / cr.h);
+      const dx = q.x + (sc.slotW - cr.w * s) / 2, dy = q.y + yOff + (sc.slotH - cr.h * s) / 2;
       const active = vi === c;
       this.drawSystem(ctx, v.system, dx, dy, s, S.dimOthers && !active ? 0.45 : 1);
       if (active) this.drawCursor(ctx, v.system, pos, dx, dy, s);
     };
-    if (S.lineMode === 'rolling') {
-      const u = 1 - ease((t - visits[c].start) / 0.45);
+    const nSlots = scr.rows * scr.cols, idx = c - scr.first;
+    const sameShape = next && next.rows === scr.rows && next.cols === scr.cols;
+    if (S.lineMode === 'paged' || !sameShape) {
+      // (a change of layout always turns the whole screen)
+      for (let j = 0; j < nSlots; j++) if (scr.first + j <= scr.last) place(scr, j, scr.first + j);
+    } else if (S.lineMode === 'rolling' && scr.cols === 1) {
+      // lines move up one slot when a line is finished
+      const u = 1 - ease((t - visits[c].start) / 0.45), my = scr.y0;
       ctx.save(); ctx.beginPath(); ctx.rect(0, my * 0.5, S.width, S.height - my); ctx.clip();
-      for (let vi = c - 1; vi < c + N; vi++) if (vi >= 0) place(vi, my + (vi - c + (c > 0 ? u : 0)) * slotH);
+      for (let k = -1; k < nSlots; k++) {
+        const vi = c + k; if (vi < 0 || vi >= visits.length) continue;
+        const sc = vi <= scr.last ? scr : next;
+        place({ ...sc, y0: scr.y0 }, 0, vi, (k + (c > 0 ? u : 0)) * scr.slotH);
+      }
       ctx.restore();
-    } else if (S.lineMode === 'paged') {
-      const base = Math.floor(c / N) * N;
-      for (let j = 0; j < N; j++) place(base + j, my + j * slotH);
-    } else { // staggered: slot j shows the visit v ≡ j (mod N) with c <= v < c+N
-      for (let v = c; v < c + N; v++) place(v, my + (v % N) * slotH);
+    } else {
+      // staggered: a finished slot already shows the line that will take its place on the next screen
+      for (let j = 0; j < nSlots; j++) {
+        if (j < idx && next.first + j <= next.last) place(next, j, next.first + j);
+        else if (scr.first + j <= scr.last) place(scr, j, scr.first + j);
+      }
     }
   }
 

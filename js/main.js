@@ -3,17 +3,17 @@ import { scoreFromPdfGlyphs, noteheadBoxes } from './pdfnotes.js';
 import { loadMusicXMLFile, parseMIDI } from './musicxml.js';
 import { decodeAudioFile, waveformPeaks } from './audio.js';
 import { alignScoreToAudio } from './align.js';
-import { Renderer, DEFAULT_SETTINGS, scorePosition, eventIndexAt, computeVisits, autoLines, musicStart } from './render.js';
+import { Renderer, DEFAULT_SETTINGS, scorePosition, eventIndexAt, computeVisits, screenSummary, cropRect, musicStart } from './render.js';
 import { exportVideo, chooseFormat } from './export.js';
 
 const $ = id => document.getElementById(id);
 
 // ------------------------------------------------------------------ state
-export const project = { pages: [], systems: [], measures: [], events: [], endTime: 0, settings: { ...DEFAULT_SETTINGS } };
+export const project = { pages: [], systems: [], measures: [], events: [], layouts: [], endTime: 0, settings: { ...DEFAULT_SETTINGS } };
 let score = null;            // symbolic score from MusicXML / MIDI
 let audioBuffer = null, peaks = null;
 const renderer = new Renderer(project);
-let curTime = 0, playing = false, selEvent = -1, curPage = 0;
+let curTime = 0, playing = false, selEvent = -1, curPage = 0, selLayout = -1;
 window.barline = { project, get score() { return score; }, renderer, seek: t => seek(t) }; // for debugging / automation
 
 function status(msg) { $('status').textContent = msg; }
@@ -23,9 +23,9 @@ const duration = () => project.endTime || (audioBuffer ? audioBuffer.duration : 
 
 // ------------------------------------------------------------------ undo
 const undoStack = [], redoStack = [];
-const snapshot = () => JSON.stringify({ s: project.systems, m: project.measures, e: project.events });
+const snapshot = () => JSON.stringify({ s: project.systems, m: project.measures, e: project.events, l: project.layouts });
 function pushUndo() { undoStack.push(snapshot()); if (undoStack.length > 200) undoStack.shift(); redoStack.length = 0; }
-function restore(snap) { const o = JSON.parse(snap); project.systems = o.s; project.measures = o.m; project.events = o.e; changed(); }
+function restore(snap) { const o = JSON.parse(snap); project.systems = o.s; project.measures = o.m; project.events = o.e; project.layouts = o.l || []; changed(); }
 function undo() { if (!undoStack.length) return; redoStack.push(snapshot()); restore(undoStack.pop()); }
 function redo() { if (!redoStack.length) return; undoStack.push(snapshot()); restore(redoStack.pop()); }
 
@@ -60,7 +60,7 @@ function updateStats() {
     txt += `<br>${score.source === 'pdf' ? 'Notes read from the PDF' : `Symbolic score (${score.source})`}: ${score.measures.length} measures, ${score.notes.length} notes, ${score.playOrder.length} measures played with repeats`;
     if (P.measures.length && score.measures.length !== P.measures.length) { txt += `<br>⚠ measure counts differ: fix barlines or use “Fit measures to MusicXML”.`; warn = true; }
   }
-  if (P.systems.length) txt += `<br>Video shows ${P.settings.mode === 'scroll' ? 'a scrolling strip' : autoLines(P) + ' line(s) at a time'}.`;
+  if (P.systems.length) txt += `<br>Video shows ${P.settings.mode === 'scroll' ? 'a scrolling strip' : (screenSummary(P) || 'lines as set (needs timing)')}.`;
   $('layoutStat').innerHTML = txt; $('layoutStat').classList.toggle('warn', warn);
   const nVis = P.events.length ? computeVisits(P).length : 0;
   $('timingStat').innerHTML = `${P.events.length} timing markers · ${nVis} line changes` + (audioBuffer ? `<br>Audio ${fmt(audioBuffer.duration)}` : '<br>No audio loaded');
@@ -74,7 +74,7 @@ $('fScore').onchange = async e => {
   try {
     status('Loading score…');
     project.pages = await loadScoreFiles(files, status);
-    curPage = 0; project.systems = []; project.measures = []; project.events = [];
+    curPage = 0; project.systems = []; project.measures = []; project.events = []; project.layouts = [];
     undoStack.length = 0;
     fitPageZoom();
     await detect();
@@ -214,7 +214,28 @@ function tap(systemTap) {
 }
 
 // ------------------------------------------------------------------ event inspector
+// ------------------------------------------------------------------ layout markers
+// project.layouts: [{t, lines, columns}] — from time t on, line mode shows `lines` lines in
+// `columns` columns ('auto' = fit as many as the systems' size allows); each also starts a new screen.
+
+const layoutLabel = L => `${L.lines === 'auto' ? 'auto' : L.lines + ' line' + (L.lines > 1 ? 's' : '')}${L.columns === 'auto' ? '' : ' ×' + L.columns + ' col'}`;
+$('bAddLayout').onclick = () => {
+  pushUndo();
+  project.layouts.push({ t: curTime, lines: 'auto', columns: 'auto' });
+  project.layouts.sort((a, b) => a.t - b.t);
+  selLayout = project.layouts.findIndex(L => L.t === curTime); selEvent = -1;
+  status('Layout marker added at the playhead: choose lines and columns in the Timing panel; drag its flag in the ruler to move it.');
+  changed();
+};
+$('lyLines').onchange = $('lyCols').onchange = () => {
+  const L = project.layouts[selLayout]; if (!L) return;
+  pushUndo(); L.lines = $('lyLines').value; L.columns = $('lyCols').value; changed();
+};
+$('lyDel').onclick = () => { if (selLayout < 0) return; pushUndo(); project.layouts.splice(selLayout, 1); selLayout = -1; changed(); };
 function updateInspector() {
+  const L = project.layouts[selLayout];
+  $('lyInspector').classList.toggle('hidden', !L);
+  if (L) { $('lyTime').textContent = fmt(L.t); $('lyLines').value = String(L.lines); $('lyCols').value = String(L.columns); }
   const has = selEvent >= 0 && selEvent < project.events.length;
   $('evInspector').classList.toggle('hidden', !has);
   if (!has) return;
@@ -239,7 +260,7 @@ function bindSettings() {
   const map = [
     ['sFps', 'fps', Number], ['sMode', 'mode'], ['sLines', 'lines'], ['sLineMode', 'lineMode'], ['sDim', 'dimOthers', null, 'checked'],
     ['sStretch', 'scrollStretch', null, 'checked'], ['sSpeed', 'scrollSpeed', Number], ['sPlayhead', 'playhead', Number], ['sStripH', 'scrollHeight', Number],
-    ['sPad', 'padding', Number], ['sCursor', 'cursor'], ['sCurColor', 'cursorColor'], ['sBg', 'background'],
+    ['sPad', 'padding', Number], ['sGap', 'cropGap', Number], ['sCols', 'columns'], ['sCursor', 'cursor'], ['sCurColor', 'cursorColor'], ['sBg', 'background'],
   ];
   for (const [id, key, conv, prop = 'value'] of map) {
     $(id)[prop] = S[key];
@@ -292,6 +313,21 @@ function drawPage() {
     pctx.strokeStyle = 'rgba(79,140,255,0.9)'; pctx.lineWidth = 2 * lw; pctx.strokeRect(s.x0, s.y0, s.x1 - s.x0, s.y1 - s.y0);
     pctx.fillStyle = 'rgba(79,140,255,0.9)'; pctx.font = `${12 * lw}px sans-serif`;
     pctx.fillText(`S${si + 1}`, s.x0 - 26 * lw, s.y0 + 12 * lw);
+  });
+  // what the video shows of each line: dashed; bold with handles when the Crop tool is active
+  const cropping = tool() === 'crop';
+  project.systems.forEach((s, si) => {
+    if (s.page !== curPage) return;
+    const c = cropRect(project, si), manual = s.cropTop != null || s.cropBot != null;
+    pctx.save();
+    pctx.strokeStyle = manual ? 'rgba(230,120,0,0.95)' : 'rgba(230,120,0,0.6)'; pctx.lineWidth = (cropping ? 2 : 1) * lw;
+    pctx.setLineDash([6 * lw, 4 * lw]); pctx.strokeRect(c.x0, c.y0, c.w, c.h); pctx.setLineDash([]);
+    if (cropping) {
+      pctx.fillStyle = 'rgba(230,120,0,0.95)';
+      for (const y of [c.y0, c.y1]) pctx.fillRect((c.x0 + c.x1) / 2 - 20 * lw, y - 3 * lw, 40 * lw, 6 * lw);
+      if (manual) { pctx.font = `${11 * lw}px sans-serif`; pctx.fillText('manual crop (double-click to reset)', c.x0 + 4 * lw, c.y0 - 4 * lw); }
+    }
+    pctx.restore();
   });
   project.measures.forEach((m, mi) => {
     const s = project.systems[m.system]; if (!s || s.page !== curPage) return;
@@ -352,9 +388,21 @@ function hitTest(p) {
   const mo = ms.find(o => p.x >= o.m.x0 && p.x <= o.m.x1);
   return mo ? { type: 'measure', si, mi: mo.i } : { type: 'system', si };
 }
+function cropHit(p) {
+  const tol = 8 / pageScale;
+  for (let si = 0; si < project.systems.length; si++) {
+    if (project.systems[si].page !== curPage) continue;
+    const c = cropRect(project, si);
+    if (p.x < c.x0 - tol || p.x > c.x1 + tol) continue;
+    if (Math.abs(p.y - c.y0) < tol) return { type: 'crop', si, edge: 'top' };
+    if (Math.abs(p.y - c.y1) < tol) return { type: 'crop', si, edge: 'bot' };
+  }
+  return null;
+}
 pc.addEventListener('mousemove', ev => {
   const p = pagePoint(ev);
   if (drag) return pageDrag(p);
+  if (tool() === 'crop') { pc.style.cursor = cropHit(p) ? 'ns-resize' : 'default'; return; }
   const h = tool() === 'select' ? hitTest(p) : null;
   pc.style.cursor = !h ? 'crosshair' : h.type === 'bar' || (h.type === 'edge' && h.edge[0] === 'x') ? 'ew-resize' : h.type === 'edge' ? 'ns-resize' : 'pointer';
 });
@@ -362,6 +410,7 @@ pc.addEventListener('mousedown', ev => {
   if (!project.pages.length) return;
   const p = pagePoint(ev); const T = tool();
   if (T === 'addsys') { drag = { type: 'newsys', start: p, rect: null }; return; }
+  if (T === 'crop') { const h = cropHit(p); if (h) { pushUndo(); drag = h; } return; }
   if (T === 'addbar') {
     const si = systemAt(p); if (si < 0) return;
     const mi = project.measures.findIndex(m => m.system === si && p.x > m.x0 && p.x < m.x1); if (mi < 0) return;
@@ -394,12 +443,25 @@ pc.addEventListener('mousedown', ev => {
     if (occ.length) { const nxt = occ.find(o => o.e.t > curTime + 0.01) || occ[0]; selEvent = nxt.k; seek(nxt.e.t); }
   }
 });
+pc.addEventListener('dblclick', ev => {
+  if (tool() !== 'crop') return;
+  const p = pagePoint(ev);
+  const si = project.systems.findIndex((s, i) => { if (s.page !== curPage) return false; const c = cropRect(project, i); return p.x >= c.x0 && p.x <= c.x1 && p.y >= c.y0 && p.y <= c.y1; });
+  if (si < 0) return;
+  const s = project.systems[si]; if (s.cropTop == null && s.cropBot == null) return;
+  pushUndo(); delete s.cropTop; delete s.cropBot; status(`Line S${si + 1}: automatic crop restored.`); changed();
+});
+document.querySelectorAll('input[name=tool]').forEach(r => r.addEventListener('change', drawPage));
 function pageDrag(p) {
   if (drag.type === 'newsys') {
     drag.rect = { x0: Math.min(drag.start.x, p.x), y0: Math.min(drag.start.y, p.y), x1: Math.max(drag.start.x, p.x), y1: Math.max(drag.start.y, p.y) };
     drawPage(); return;
   }
   const s = project.systems[drag.si];
+  if (drag.type === 'crop') {
+    if (drag.edge === 'top') s.cropTop = Math.min(s.y0, p.y); else s.cropBot = Math.max(s.y1, p.y);
+    renderer.invalidate(); drawPage(); drawPreview(); return;
+  }
   const ms = project.measures.filter(m => m.system === drag.si);
   if (drag.type === 'bar') {
     const a = project.measures[drag.a], b = project.measures[drag.b];
@@ -468,6 +530,15 @@ function drawTimeline() {
       c.fillText(label(e.measure), x + 3, H - 6);
     }
   });
+  // layout markers: flags in the ruler
+  project.layouts.forEach((L, i) => {
+    const x = Math.round(tx(L.t)) + 0.5; if (x < -60 || x > W + 60) return;
+    const sel = i === selLayout;
+    c.strokeStyle = c.fillStyle = sel ? '#ffffff' : '#b07cff'; c.lineWidth = sel ? 2 : 1;
+    c.beginPath(); c.moveTo(x, 0); c.lineTo(x, H); c.stroke();
+    const txt = layoutLabel(L); c.font = 'bold 10px sans-serif'; const tw = c.measureText(txt).width;
+    c.fillRect(x, 1, tw + 8, RULER - 2); c.fillStyle = '#121419'; c.fillText(txt, x + 4, RULER - 5);
+  });
   // playhead
   const px = tx(curTime); c.fillStyle = '#e0245e'; c.fillRect(px - 1, 0, 2, H);
   $('timeLabel').textContent = fmt(curTime);
@@ -478,9 +549,19 @@ function markerAt(x) {
   project.events.forEach((e, k) => { const d = Math.abs(tx(e.t) - x); if (d < bd) { bd = d; best = k; } });
   return best;
 }
+function layoutAt(x) {
+  let best = -1, bd = 8;
+  project.layouts.forEach((L, i) => { const d = x - tx(L.t); if (d > -4 && d < 60 && Math.abs(d) < bd + 50) { if (best < 0 || Math.abs(d) < bd) { bd = Math.abs(d); best = i; } } });
+  return best;
+}
 tc.addEventListener('mousedown', ev => {
   const r = tc.getBoundingClientRect(), x = ev.clientX - r.left, y = ev.clientY - r.top;
-  if (y < RULER) { tl.drag = { type: 'pan', x, t0: tl.t0 }; return; }
+  if (y < RULER) {
+    const li = layoutAt(x);
+    if (li >= 0) { selLayout = li; selEvent = -1; tl.drag = { type: 'layout', i: li, moved: false }; updateInspector(); drawTimeline(); return; }
+    tl.drag = { type: 'pan', x, t0: tl.t0 }; return;
+  }
+  selLayout = -1;
   const k = markerAt(x);
   if (k >= 0) { selEvent = k; tl.drag = { type: 'marker', k, moved: false }; updateInspector(); drawTimeline(); return; }
   selEvent = -1; updateInspector();
@@ -491,6 +572,11 @@ window.addEventListener('mousemove', ev => {
   if (!tl.drag) { tc.style.cursor = (ev.target === tc && markerAt(x) >= 0) ? 'ew-resize' : 'default'; return; }
   if (tl.drag.type === 'pan') { tl.t0 = Math.max(0, tl.drag.t0 - (x - tl.drag.x) / tl.pps); drawTimeline(); }
   else if (tl.drag.type === 'seek') seek(tt(x));
+  else if (tl.drag.type === 'layout') {
+    if (!tl.drag.moved) { pushUndo(); tl.drag.moved = true; }
+    project.layouts[tl.drag.i].t = Math.max(0, tt(x));
+    renderer.invalidate(); drawTimeline(); drawPreview(); updateInspector();
+  }
   else if (tl.drag.type === 'marker') {
     if (!tl.drag.moved) { pushUndo(); tl.drag.moved = true; }
     const k = tl.drag.k, ev2 = project.events;
@@ -499,7 +585,7 @@ window.addEventListener('mousemove', ev => {
     renderer.invalidate(); drawTimeline(); drawPreview(); updateInspector();
   }
 });
-window.addEventListener('mouseup', () => { if (tl.drag && tl.drag.type === 'marker' && tl.drag.moved) changed(); tl.drag = null; });
+window.addEventListener('mouseup', () => { if (tl.drag && (tl.drag.type === 'marker' || tl.drag.type === 'layout') && tl.drag.moved) changed(); tl.drag = null; });
 tc.addEventListener('wheel', ev => {
   ev.preventDefault();
   const r = tc.getBoundingClientRect(), x = ev.clientX - r.left;
@@ -621,7 +707,7 @@ $('bCancel').onclick = () => abortCtl && abortCtl.abort();
 // ------------------------------------------------------------------ project save / load
 $('bSave').onclick = async () => {
   const pages = project.pages.map(p => ({ name: p.name, data: p.canvas.toDataURL('image/png'), glyphs: p.glyphs || [], segs: p.segs || [] }));
-  const data = { app: 'barline', version: 1, settings: S, systems: project.systems, measures: project.measures, events: project.events, endTime: project.endTime, score, pages };
+  const data = { app: 'barline', version: 1, settings: S, systems: project.systems, measures: project.measures, events: project.events, layouts: project.layouts, endTime: project.endTime, score, pages };
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: 'application/json' }));
   a.download = 'project.barline.json'; a.click();
@@ -637,7 +723,7 @@ $('fProject').onchange = async e => {
       canvas.getContext('2d').drawImage(img, 0, 0); return { name: p.name, canvas, glyphs: p.glyphs || [], segs: p.segs || [] };
     }));
     Object.assign(S, data.settings);
-    project.systems = data.systems; project.measures = data.measures; project.events = data.events; project.endTime = data.endTime;
+    project.systems = data.systems; project.measures = data.measures; project.events = data.events; project.layouts = data.layouts || []; project.endTime = data.endTime;
     score = data.score || null;
     curPage = 0; undoStack.length = 0;
     bindSettings(); settingsChanged(); changed();

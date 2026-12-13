@@ -34,6 +34,7 @@
         <label><input type="radio" name="tool" value="delbar"> Remove barline</label>
         <label><input type="radio" name="tool" value="addsys"> Draw system</label>
         <label><input type="radio" name="tool" value="delsys"> Delete system</label>
+        <label title="Drag the top or bottom edge of a line's crop (what the video shows); double-click a line to return to the automatic crop"><input type="radio" name="tool" value="crop"> Crop</label>
       </div>
       <p class="stat" id="layoutStat">No score loaded.</p>
     </section>
@@ -47,6 +48,12 @@
         <div class="row"><label>Marker</label><span id="evIdx"></span></div>
         <div class="row"><label>Measure #</label><input id="evMeasure" type="number" min="1"></div>
         <div class="row"><label>Time (s)</label><input id="evTime" type="number" step="0.01"></div>
+      </div>
+      <div id="lyInspector" class="inspector hidden">
+        <div class="row"><label>Layout from</label><span id="lyTime"></span></div>
+        <div class="row"><label>Lines</label><select id="lyLines"><option value="auto">auto (fit)</option><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option></select></div>
+        <div class="row"><label>Columns</label><select id="lyCols"><option value="auto">auto</option><option>1</option><option>2</option><option>3</option></select></div>
+        <div class="row"><label></label><button id="lyDel">Remove layout marker</button></div>
       </div>
       <p class="stat" id="timingStat"></p>
       <details><summary>Keys</summary>
@@ -74,7 +81,8 @@
       <div class="row"><label>FPS</label><select id="sFps"><option>24</option><option>25</option><option selected>30</option><option>50</option><option>60</option></select></div>
       <div class="row"><label>Style</label><select id="sMode"><option value="lines">Lines (systems)</option><option value="scroll">Horizontal scroll</option></select></div>
       <div class="lines-only">
-        <div class="row"><label>Lines shown</label><select id="sLines"><option value="auto">auto</option><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option></select></div>
+        <div class="row"><label>Lines shown</label><select id="sLines"><option value="auto">auto (fit)</option><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option></select></div>
+        <div class="row"><label>Columns</label><select id="sCols" title="Lines side by side: auto puts tall (orchestral) systems next to each other when that does not make them smaller"><option value="auto">auto</option><option>1</option><option>2</option><option>3</option></select></div>
         <div class="row"><label>Turn style</label><select id="sLineMode"><option value="staggered">staggered (half-page)</option><option value="paged">paged</option><option value="rolling">rolling</option></select></div>
         <div class="row"><label>Dim other lines</label><input id="sDim" type="checkbox"></div>
       </div>
@@ -85,6 +93,7 @@
         <div class="row"><label>Strip height</label><input id="sStripH" type="range" min="0.3" max="1" step="0.01" value="0.55"></div>
       </div>
       <div class="row"><label>Crop padding</label><input id="sPad" type="range" min="0" max="4" step="0.1" title="Margin around the printed marks of each line, in staff spaces" value="1"></div>
+      <div class="row"><label>Crop gap</label><input id="sGap" type="range" min="1" max="10" step="0.5" value="3" title="White space, in staff spaces, that ends a line's marks above and below it. Raise it if tempo marks or rehearsal letters printed far from the staff are cut off. Edges can also be dragged per line with the Crop tool."></div>
       <div class="row"><label>Cursor</label><select id="sCursor"><option value="both">bar + measure box</option><option value="bar">bar</option><option value="box">measure box</option><option value="none">none</option></select></div>
       <div class="row"><label>Colours</label><input id="sCurColor" type="color" value="#e0245e" title="cursor"> <input id="sBoxColor" type="color" value="#ffc800" title="measure box"> <input id="sBg" type="color" value="#ffffff" title="background"></div>
     </section>
@@ -118,6 +127,7 @@
     <div class="paneBar">
       <button id="bPlay">▶ Play</button>
       <button id="bZoomIn">＋</button><button id="bZoomOut">－</button><button id="bZoomFit">fit</button>
+      <button id="bAddLayout" title="Change the line layout (lines, columns) from the playhead on: for passages with more or fewer staves">＋ Layout</button>
       <span class="grow"></span>
       <span id="status"></span>
     </div>
