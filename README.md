@@ -126,7 +126,7 @@ The Ninth's misses cluster in the recitatives, the "vor Gott" fermata and the pr
 conductor departs furthest from the page. Alignment runs in two passes (a loose pass gives a smoothed tempo
 curve, the score is re-timed by it, then a strict pass) and subtracts a measured 50 ms latency.
 
-### Performance (one laptop-class core, Chromium)
+### Performance (single thread, headless Chromium on a cloud VM)
 
 | stage | cost |
 |---|---|
