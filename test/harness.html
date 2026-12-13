@@ -27,7 +27,7 @@ window.runAlign = async (scoreUrl, audioUrl) => {
 // also compares pitches measure by measure (only meaningful when the measure counts agree).
 window.runPdfScore = async (pdfUrl, refUrl) => {
   const pages = await loadScoreFiles([await fileFrom(pdfUrl)]);
-  const L = buildLayout(pages, pages.map(p => analyzePage(p.canvas, { heads: noteheadBoxes(p.glyphs) })));
+  const L = buildLayout(pages, pages.map(p => analyzePage(p.canvas, { heads: noteheadBoxes(p.glyphs), segs: p.segs })));
   const t0 = performance.now();
   const score = scoreFromPdfGlyphs(pages, L.systems, L.measures);
   const ms = performance.now() - t0;
@@ -56,7 +56,7 @@ window.runPdfScore = async (pdfUrl, refUrl) => {
 };
 window.runAlignPdf = async (pdfUrl, audioUrl) => {
   const pages = await loadScoreFiles([await fileFrom(pdfUrl)]);
-  const L = buildLayout(pages, pages.map(p => analyzePage(p.canvas, { heads: noteheadBoxes(p.glyphs) })));
+  const L = buildLayout(pages, pages.map(p => analyzePage(p.canvas, { heads: noteheadBoxes(p.glyphs), segs: p.segs })));
   const score = scoreFromPdfGlyphs(pages, L.systems, L.measures);
   if (!score) throw new Error('no music font in ' + pdfUrl);
   const ab = await (await fetch(audioUrl)).arrayBuffer();
@@ -70,7 +70,7 @@ window.runLayout = async (urls) => {
   if (window.__bc !== undefined) globalThis.SF_BAR_COV = window.__bc;
   const files = await Promise.all(urls.map(fileFrom));
   const pages = await loadScoreFiles(files);
-  const an = pages.map(p => analyzePage(p.canvas));
+  const an = pages.map(p => analyzePage(p.canvas, window.NOVEC ? {} : { heads: noteheadBoxes(p.glyphs), segs: p.segs }));
   const L = buildLayout(pages, an);
   return { pages: pages.length, systems: L.systems.map(s => ({ page: s.page, staves: s.staves.length, x0: s.x0, x1: s.x1, y0: Math.round(s.y0), y1: Math.round(s.y1) })), measuresPerSystem: L.systems.map((_, i) => L.measures.filter(m => m.system === i).length) };
 };

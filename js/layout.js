@@ -31,7 +31,7 @@ export async function loadScoreFiles(files, onProgress = () => {}) {
         // text drawn with fonts: notation programs draw music symbols as characters of a music font,
         // which lets pdfnotes.js read the notes directly (not for scans, which are images)
         const glyphs = straight === canvas ? await pageGlyphs(page, vp) : [];
-        pages.push({ canvas: straight, name: `${file.name} p${i}`, glyphs });
+        pages.push({ canvas: straight, name: `${file.name} p${i}`, glyphs, segs: glyphs.segs || [] });
       }
     } else {
       onProgress(`Loading ${file.name}`);
@@ -62,7 +62,44 @@ async function pageGlyphs(page, vp) {
       if (!names.has(id)) { let f = null; try { f = page.commonObjs.get(id); } catch { } names.set(id, { name: ((f && f.name) || '').replace(/^[A-Z]{6}\+/, ''), fm: (f && f.fontMatrix) || [0.001, 0, 0, 0.001, 0, 0] }); }
       return names.get(id);
     };
-    let ctm = vp.transform.slice(), stack = [];
+    let ctm = vp.transform.slice(), stack = [], lw = 1;
+    // straight horizontal and vertical strokes and thin filled rectangles (staff lines, barlines,
+    // stems, ledger lines), in page pixels: {x0, y0, x1, y1, w} with x0 <= x1, y0 <= y1
+    const segs = [];
+    const P = pdfjs.DrawOPS || { moveTo: 0, lineTo: 1, curveTo: 2, quadraticCurveTo: 3, closePath: 4 };
+    const strokeOps = new Set([O.stroke, O.closeStroke, O.fillStroke, O.eoFillStroke, O.closeFillStroke, O.closeEOFillStroke]);
+    const fillOps = new Set([O.fill, O.eoFill, O.fillStroke, O.eoFillStroke, O.closeFillStroke, O.closeEOFillStroke]);
+    const addSeg = (ax, ay, bx, by, wd) => {
+      const dx = Math.abs(bx - ax), dy = Math.abs(by - ay);
+      if (dy <= Math.max(0.5, dx * 0.01) || dx <= Math.max(0.5, dy * 0.01))
+        segs.push({ x0: Math.min(ax, bx), y0: Math.min(ay, by), x1: Math.max(ax, bx), y1: Math.max(ay, by), w: wd });
+    };
+    const pathSegs = (op, data) => {
+      if (!data) return;
+      const sc = Math.sqrt(Math.abs(ctm[0] * ctm[3] - ctm[1] * ctm[2])) || 1;
+      const T = (x, y) => [ctm[0] * x + ctm[2] * y + ctm[4], ctm[1] * x + ctm[3] * y + ctm[5]];
+      const subs = []; let cur = null, bad = false;
+      for (let k = 0; k < data.length;) {
+        const c = data[k++];
+        if (c === P.moveTo) { cur = { pts: [T(data[k], data[k + 1])], bad: false }; subs.push(cur); k += 2; }
+        else if (c === P.lineTo) { if (cur) cur.pts.push(T(data[k], data[k + 1])); k += 2; }
+        else if (c === P.curveTo) { if (cur) cur.bad = true; k += 6; }
+        else if (c === P.quadraticCurveTo) { if (cur) cur.bad = true; k += 4; }
+        else if (c === P.closePath) { if (cur) cur.closed = true; }
+        else { bad = true; break; }
+      }
+      if (bad) return;
+      for (const sp of subs) {
+        if (sp.bad) continue;
+        if (strokeOps.has(op)) for (let k = 1; k < sp.pts.length; k++) addSeg(sp.pts[k - 1][0], sp.pts[k - 1][1], sp.pts[k][0], sp.pts[k][1], lw * sc);
+        if (fillOps.has(op) && sp.pts.length >= 4 && sp.pts.length <= 5) {
+          const xs = sp.pts.map(p => p[0]), ys = sp.pts.map(p => p[1]);
+          const xa = Math.min(...xs), xb = Math.max(...xs), ya = Math.min(...ys), yb = Math.max(...ys);
+          if (!sp.pts.every(p => (Math.abs(p[0] - xa) < 0.2 || Math.abs(p[0] - xb) < 0.2) && (Math.abs(p[1] - ya) < 0.2 || Math.abs(p[1] - yb) < 0.2))) continue;
+          if (xb - xa >= yb - ya) addSeg(xa, (ya + yb) / 2, xb, (ya + yb) / 2, yb - ya); else addSeg((xa + xb) / 2, ya, (xa + xb) / 2, yb, xb - xa);
+        }
+      }
+    };
     let tm = [1, 0, 0, 1, 0, 0], tlm = tm, font = null, size = 1, cs = 0, ws = 0, hs = 1, lead = 0, rise = 0;
     const out = [];
     const td = (x, y) => { tlm = mul([1, 0, 0, 1, x, y], tlm); tm = tlm; };
@@ -79,11 +116,14 @@ async function pageGlyphs(page, vp) {
     };
     for (let i = 0; i < F.length; i++) {
       const f = F[i], a = A[i];
-      if (f === O.save) stack.push(ctm);
-      else if (f === O.restore) ctm = stack.pop() || ctm;
+      if (f === O.save) stack.push([ctm, lw]);
+      else if (f === O.restore) { const t = stack.pop(); if (t) [ctm, lw] = t; }
+      else if (f === O.setLineWidth) lw = a[0];
+      else if (f === O.setGState) { for (const [k, v] of a[0] || []) if (k === 'LW') lw = v; }
+      else if (f === O.constructPath) pathSegs(a[0], a[1] && a[1][0]);
       else if (f === O.transform) ctm = mul(a, ctm);
-      else if (f === O.paintFormXObjectBegin) { stack.push(ctm); if (a && a[0]) ctm = mul(a[0], ctm); }
-      else if (f === O.paintFormXObjectEnd) ctm = stack.pop() || ctm;
+      else if (f === O.paintFormXObjectBegin) { stack.push([ctm, lw]); if (a && a[0]) ctm = mul(a[0], ctm); }
+      else if (f === O.paintFormXObjectEnd) { const t = stack.pop(); if (t) [ctm, lw] = t; }
       else if (f === O.beginText) { tm = tlm = [1, 0, 0, 1, 0, 0]; }
       else if (f === O.setFont) { font = fontInfo(a[0]); size = a[1]; }
       else if (f === O.setTextMatrix) { tm = tlm = a.slice(0, 6).length === 6 ? a.slice(0, 6) : a[0]; }
@@ -99,6 +139,7 @@ async function pageGlyphs(page, vp) {
       else if (f === O.nextLineShowText) { td(0, -lead); show(a[0]); }
       else if (f === O.nextLineSetSpacingShowText) { ws = a[0]; cs = a[1]; td(0, -lead); show(a[2]); }
     }
+    out.segs = segs;
     return out;
   } catch (err) { console.warn('could not read text of page', err); return []; }
 }
@@ -261,11 +302,16 @@ export function analyzePage(canvas, opts = {}) {
     }
   }
   if (opts.debugLines) opts.debugLines.push({ sp0, lines: lines.map(l => [Math.round(l.y), Math.round(l.len)]), staves: staves.map(s => s.lines.map(Math.round)) });
+  // PDFs from notation software draw staff lines and barlines as vector strokes: use their exact
+  // coordinates instead of the pixels when the page has them (opts.segs, from pageGlyphs)
+  const vecStaves = opts.segs && opts.segs.length ? vectorStaves(opts.segs, w) : [];
+  if (vecStaves.length) staves.splice(0, staves.length, ...vecStaves);
   if (!staves.length) return { staffSpace: 0, systems: [] };
   const space = median(staves.map(s => s.space));
 
   // 3. Horizontal extent of each staff: columns where (nearly) all five lines are black.
   for (const st of staves) {
+    if (st.vec) continue; // extent already known
     const cover = new Uint8Array(w);
     for (let x = 0; x < w; x++) {
       let c = 0;
@@ -293,6 +339,7 @@ export function analyzePage(canvas, opts = {}) {
     const xa = Math.min(s1.x0, s2.x0) - Math.round(space * 3), xb = Math.max(s1.x0, s2.x0) + Math.round(space * 1.5);
     const y0 = Math.round(s1.bottom) + 1, y1 = Math.round(s2.top) - 1;
     if (y1 <= y0) return true;
+    if (s1.vec && opts.segs.some(g => g.x1 - g.x0 < 1 && g.x0 >= xa && g.x0 <= xb && g.y0 <= y0 + 1 && g.y1 >= y1 - 1)) return true;
     for (let x = Math.max(0, xa); x <= Math.min(w - 1, xb); x++) {
       let c = 0; for (let y = y0; y <= y1; y++) c += faint(x, y) ? 1 : 0;
       if (c >= (y1 - y0 + 1) * 0.9) return true;
@@ -313,6 +360,10 @@ export function analyzePage(canvas, opts = {}) {
   const pre = systems.map(sts => {
     const x0 = Math.min(...sts.map(s => s.x0)), x1 = Math.max(...sts.map(s => s.x1));
     const y0 = sts[0].top, y1 = sts[sts.length - 1].bottom;
+    if (vecStaves.length) { // barlines straight from the vector strokes
+      const xs = vectorBarlines(opts.segs, sts, space, x0, x1);
+      return { x0, x1, y0, y1, sts, runs: xs.map(x => [x, x]), bridges: xs.map(() => sts.slice(1).map(() => true)) };
+    }
     const isBar = new Uint8Array(w);
     const outer = Math.round(space * 0.8);
     // per staff and column: fraction of the staff height that is dark. Thin barlines in downscaled
@@ -437,6 +488,70 @@ export function analyzePage(canvas, opts = {}) {
     };
   });
   return { staffSpace: space, systems: result };
+}
+
+// Five evenly spaced long horizontal strokes with the same extent make a staff.
+function vectorStaves(segs, pageW) {
+  const hs = segs.filter(g => g.y1 - g.y0 < 0.75 && g.x1 - g.x0 > 1).map(g => ({ y: (g.y0 + g.y1) / 2, x0: g.x0, x1: g.x1, w: g.w }))
+    .sort((a, b) => a.y - b.y || a.x0 - b.x0);
+  // leave out flat beams (thicker than most horizontal strokes, which are staff and ledger lines)
+  const medW = median(hs.map(g => g.w));
+  for (let k = hs.length - 1; k >= 0; k--) if (hs[k].w > medW * 2.5) hs.splice(k, 1);
+  // join the pieces of one line (some programs draw staff lines bar by bar)
+  const rows = [];
+  for (let i = 0; i < hs.length;) {
+    let j = i; while (j + 1 < hs.length && hs[j + 1].y - hs[i].y < 0.6) j++;
+    const same = hs.slice(i, j + 1).sort((a, b) => a.x0 - b.x0);
+    let r = null;
+    for (const g of same) {
+      if (r && g.x0 <= r.x1 + 3) { r.x1 = Math.max(r.x1, g.x1); r.w = Math.min(r.w, g.w); }
+      else { r = { ...g }; rows.push(r); }
+    }
+    i = j + 1;
+  }
+  const L = rows.filter(r => r.x1 - r.x0 > pageW * 0.12).sort((a, b) => a.y - b.y);
+  const staves = [], used = new Uint8Array(L.length);
+  for (let i = 0; i < L.length; i++) {
+    if (used[i]) continue;
+    const same = (a, b) => Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0) >= 0.95 * Math.max(a.x1 - a.x0, b.x1 - b.x0);
+    const pick = [i];
+    for (let j = i + 1; j < L.length && pick.length < 5; j++) {
+      if (used[j] || !same(L[i], L[j])) continue;
+      const d = L[j].y - L[pick[pick.length - 1]].y, d0 = pick.length > 1 ? L[pick[1]].y - L[pick[0]].y : d;
+      if (d < 2) continue;
+      if (pick.length > 1 && Math.abs(d - d0) > Math.max(0.6, d0 * 0.06)) break;
+      if (pick.length === 1 && d > pageW * 0.04) break;
+      pick.push(j);
+    }
+    if (pick.length < 5) continue;
+    const ls = pick.map(j => L[j]), sp = (ls[4].y - ls[0].y) / 4;
+    if (ls.some(l => l.w > sp * 0.3)) continue; // flat beams, not lines
+    pick.forEach(j => { used[j] = 1; });
+    staves.push({ top: ls[0].y - ls[0].w / 2, bottom: ls[4].y + ls[4].w / 2, lines: ls.map(l => l.y), space: sp,
+      x0: median(ls.map(l => l.x0)), x1: median(ls.map(l => l.x1)), vec: true });
+  }
+  return staves.sort((a, b) => a.top - b.top);
+}
+
+// Vertical strokes at one x that together cover every staff of the system, each piece starting at a
+// staff's top line and ending at a staff's bottom line (stems end wherever their note or beam is).
+function vectorBarlines(segs, sts, space, x0, x1) {
+  const tol = space * 0.3, yTop = sts[0].lines[0] - tol, yBot = sts[sts.length - 1].lines[4] + tol;
+  // (a stroke may also run from one staff's edge to the next staff's, across the gap)
+  const atEdge = y => sts.some(s => Math.abs(y - s.lines[0]) <= tol || Math.abs(y - s.lines[4]) <= tol);
+  const atTop = atEdge, atBot = atEdge;
+  const vs = segs.filter(g => g.x1 - g.x0 < 1 && g.x0 > x0 - space && g.x0 < x1 + space && g.y1 > yTop && g.y0 < yBot && g.y1 - g.y0 > space && atTop(g.y0) && atBot(g.y1))
+    .sort((a, b) => a.x0 - b.x0);
+  const out = [];
+  for (let i = 0; i < vs.length;) {
+    let j = i; while (j + 1 < vs.length && vs[j + 1].x0 - vs[j].x0 <= 1) j++;
+    const cl = vs.slice(i, j + 1).sort((a, b) => a.y0 - b.y0);
+    const ivs = [];
+    for (const g of cl) { const l = ivs[ivs.length - 1]; if (l && g.y0 <= l.y1 + 1.5) l.y1 = Math.max(l.y1, g.y1); else ivs.push({ y0: g.y0, y1: g.y1 }); }
+    if (sts.every(s => ivs.some(iv => iv.y0 <= s.lines[0] + tol && iv.y1 >= s.lines[4] - tol))) out.push(cl.reduce((a, g) => a + g.x0, 0) / cl.length);
+    i = j + 1;
+  }
+  return out;
 }
 
 // If most systems have k > 1 staves, merge neighbouring groups that add up to k when they are

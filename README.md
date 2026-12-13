@@ -51,10 +51,11 @@ looks exactly as printed, and the MusicXML is used only for timing.
 The aligner needs the notes. In order of preference:
 
 * **Nothing extra, for PDFs exported from notation software.** A MuseScore PDF (or any PDF in a SMuFL music font such as
-  Bravura or Leland) carries its notes as music-font characters. Barline reads them straight from the PDF: noteheads,
+  Bravura or Leland) carries its notes as music-font characters and its staff lines and barlines as vector strokes.
+  Barline reads both straight from the PDF (no image recognition needed): noteheads,
   clefs, key signatures, accidentals, rests, repeats and voltas give pitches and rhythms per measure. On seven MuseScore piano
-  scores (Bach to Liszt) it found 93–99% of pitches correctly, and alignment from the PDF alone is within 0.25 s for
-  87–100% of measures on six of them (42% on the Liszt). Sibelius PDFs use the older Opus font; that
+  scores (Bach to Liszt) it found the exact measure count on six and 93–99% of pitches correctly; alignment from the PDF
+  alone is within 0.25 s for 88–100% of measures on those six. Sibelius PDFs use the older Opus font; that
   mapping is included but not yet tested on a real Sibelius export. Scans and PDFs whose fonts can't be read need one of
   the options below.
 * **Existing MusicXML/MIDI** of the same edition (MuseScore, IMSLP, OpenScore, publisher files). If it comes from a

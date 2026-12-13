@@ -115,7 +115,7 @@ async function detect() {
   for (let i = 0; i < project.pages.length; i++) {
     status(`Analysing page ${i + 1}/${project.pages.length}…`);
     await new Promise(r => setTimeout(r));
-    analyses.push(analyzePage(project.pages[i].canvas, { stavesPerSystem: parseInt($('sStaves').value, 10), heads: noteheadBoxes(project.pages[i].glyphs) }));
+    analyses.push(analyzePage(project.pages[i].canvas, { stavesPerSystem: parseInt($('sStaves').value, 10), heads: noteheadBoxes(project.pages[i].glyphs), segs: project.pages[i].segs }));
   }
   const { systems, measures } = buildLayout(project.pages, analyses);
   project.systems = systems; project.measures = measures;
@@ -606,7 +606,7 @@ $('bCancel').onclick = () => abortCtl && abortCtl.abort();
 
 // ------------------------------------------------------------------ project save / load
 $('bSave').onclick = async () => {
-  const pages = project.pages.map(p => ({ name: p.name, data: p.canvas.toDataURL('image/png'), glyphs: p.glyphs || [] }));
+  const pages = project.pages.map(p => ({ name: p.name, data: p.canvas.toDataURL('image/png'), glyphs: p.glyphs || [], segs: p.segs || [] }));
   const data = { app: 'barline', version: 1, settings: S, systems: project.systems, measures: project.measures, events: project.events, endTime: project.endTime, score, pages };
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: 'application/json' }));
@@ -620,7 +620,7 @@ $('fProject').onchange = async e => {
     project.pages = await Promise.all(data.pages.map(async p => {
       const img = new Image(); img.src = p.data; await img.decode();
       const canvas = document.createElement('canvas'); canvas.width = img.width; canvas.height = img.height;
-      canvas.getContext('2d').drawImage(img, 0, 0); return { name: p.name, canvas, glyphs: p.glyphs || [] };
+      canvas.getContext('2d').drawImage(img, 0, 0); return { name: p.name, canvas, glyphs: p.glyphs || [], segs: p.segs || [] };
     }));
     Object.assign(S, data.settings);
     project.systems = data.systems; project.measures = data.measures; project.events = data.events; project.endTime = data.endTime;
