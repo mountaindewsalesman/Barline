@@ -104,11 +104,16 @@ window.runScanScore = async (urls, refUrl) => {
 window.runAlignScan = async (urls, audioUrl) => {
   const { pages, L } = await scanLayout(urls);
   const { bitmapSymbols, withStaffFixes } = await import('../js/bitmapnotes.js');
-  const { checkScanWithAudio } = await import('../js/scancheck.js');
+  const { checkWithAudio } = await import('../js/scancheck.js');
   let items = bitmapSymbols(pages, L.systems);
   const orig = new Map(items.filter(i => i.hdr).map(i => [i.si + ':' + i.staff + ':' + i.kind, i.a]));
-  // INJECT: misread clefs (every 4th line, last staff) and keys (+2 on lines 3-8), to test the audio check
-  if (window.INJECT) items = items.map(i => !i.hdr ? i : i.kind === 'clef' && i.si % 4 === 1 && i.staff === L.systems[i.si].staves.length - 1 ? { ...i, a: i.a === 'G' ? 'F' : 'G' } : i.kind === 'key' && i.si >= 3 && i.si <= 8 ? { ...i, a: Math.max(-7, Math.min(7, i.a + 2)) } : i);
+  // INJECT, to test the audio check: 'clef' flips the last staff's clef on every 4th line; 'key' adds 2 sharps on
+  // lines 3-8; 'transp' writes staff 1 as for a B-flat instrument (a tone higher: steps +1, key +2)
+  const inj = window.INJECT || '';
+  const last = i => i.staff === L.systems[i.si].staves.length - 1;
+  if (inj.includes('clef')) items = items.map(i => i.hdr && i.kind === 'clef' && i.si % 4 === 1 && last(i) ? { ...i, a: i.a === 'G' ? 'F' : 'G' } : i);
+  if (inj.includes('key')) items = items.map(i => i.hdr && i.kind === 'key' && i.si >= 3 && i.si <= 8 ? { ...i, a: Math.max(-7, Math.min(7, i.a + 2)) } : i);
+  if (inj.includes('transp')) items = items.map(i => i.staff !== 0 ? i : i.hdr && i.kind === 'key' ? { ...i, a: Math.min(7, i.a + 2) } : i.kind === 'head' || i.kind === 'acc' ? { ...i, step: i.step + 1 } : i);
   let score = scoreFromBitmap(pages, L.systems, L.measures, items);
   if (!score) throw new Error('no notes found');
   const ab = await (await fetch(audioUrl)).arrayBuffer();
@@ -118,13 +123,13 @@ window.runAlignScan = async (urls, audioUrl) => {
   let check = null;
   if (!window.NOCHECK) {
     const t1 = performance.now();
-    const chk = checkScanWithAudio(pages, L.systems, L.measures, items, res.events.filter(e => e.measure < L.measures.length), res.chroma);
+    const chk = checkWithAudio({ pages, systems: L.systems, measures: L.measures, events: res.events, chroma: res.chroma, bands: res.bands,
+      build: () => scoreFromBitmap(pages, L.systems, L.measures, withStaffFixes(items, L.systems), { keepStaff: true }), items: withStaffFixes(items, L.systems) });
     for (const c of chk.keys) L.systems[c.si].staves[c.staff].keyAuto = c.key;
-    for (const c of chk.clefs) L.systems[c.si].staves[c.staff].clefAuto = c.clef;
     const ok = c => orig.get(c.si + ':' + c.staff + ':' + (c.clef ? 'clef' : 'key')) === (c.clef || c.key);
-    check = { ms: Math.round(performance.now() - t1), keys: chk.keys.length, keysToRead: chk.keys.filter(ok).length, clefs: chk.clefs.length, clefsToRead: chk.clefs.filter(ok).length,
-      list: [...chk.keys, ...chk.clefs].map(c => `${c.si}:${c.staff}:${c.clef || c.key}(${orig.get(c.si + ':' + c.staff + ':' + (c.clef ? 'clef' : 'key'))})`).join(' ') };
-    if (chk.keys.length || chk.clefs.length) {
+    check = { ms: Math.round(performance.now() - t1), transp: chk.transp.map(c => c.staff + ':' + c.d).join(' '), keys: chk.keys.length, keysToRead: chk.keys.filter(ok).length, clefDoubts: chk.clefDoubts.length, doubtsRight: chk.clefDoubts.filter(ok).length,
+      list: [...chk.keys, ...chk.clefDoubts].map(c => `${c.si}:${c.staff}:${c.clef || c.key}(${orig.get(c.si + ':' + c.staff + ':' + (c.clef ? 'clef' : 'key'))})`).join(' ') };
+    if (chk.keys.length || chk.transp.length) {
       score = scoreFromBitmap(pages, L.systems, L.measures, withStaffFixes(items, L.systems));
       res = await alignScoreToAudio(score, audio, () => {});
     }
@@ -159,12 +164,18 @@ window.scanDebug = async (urls, si) => {
 window.runAlignPdf = async (pdfUrl, audioUrl) => {
   const pages = await loadScoreFiles([await fileFrom(pdfUrl)]);
   const L = buildLayout(pages, pages.map(p => analyzePage(p.canvas, { heads: noteheadBoxes(p.glyphs), segs: p.segs })));
-  const score = scoreFromPdfGlyphs(pages, L.systems, L.measures);
+  let score = scoreFromPdfGlyphs(pages, L.systems, L.measures);
   if (!score) throw new Error('no music font in ' + pdfUrl);
   const ab = await (await fetch(audioUrl)).arrayBuffer();
   const ctx = new AudioContext(); const audio = await ctx.decodeAudioData(ab);
   const t0 = performance.now();
-  const res = await alignScoreToAudio(score, audio, () => {});
+  let res = await alignScoreToAudio(score, audio, () => {});
+  if (!window.NOCHECK) { // transpositions, as the app does
+    const { checkWithAudio } = await import('../js/scancheck.js');
+    const chk = checkWithAudio({ pages, systems: L.systems, measures: L.measures, events: res.events, chroma: res.chroma, bands: res.bands, build: () => scoreFromPdfGlyphs(pages, L.systems, L.measures, { keepStaff: true }) });
+    console.error('check', JSON.stringify(chk.transp));
+    if (chk.transp.length) { score = scoreFromPdfGlyphs(pages, L.systems, L.measures); res = await alignScoreToAudio(score, audio, () => {}); }
+  }
   return { timings: res.timings, events: res.events, ms: performance.now() - t0, notes: score.notes.length, nMeasures: score.measures.length, playOrder: score.playOrder, numbers: score.measures.map(m => m.number) };
 };
 window.runLayout = async (urls) => {

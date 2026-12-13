@@ -63,3 +63,4 @@ progress { width: 100%; }
 #staffFix label { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 #staffFix label.sfAll { justify-content: flex-start; font-size: 12px; color: #aab; }
 #staffFix select { flex: 1; max-width: 170px; }
+#staffFix .sfNote { color: #ff6b8a; font-size: 12px; }

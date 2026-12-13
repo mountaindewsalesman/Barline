@@ -14,10 +14,10 @@ import { scoreFromSymbols } from './pdfnotes.js';
 const DEBUG = () => globalThis.SF_BMP_DEBUG;
 
 // Entry point: pages (with canvas), layout systems and measures -> rough score, or null when too few notes.
-export function scoreFromBitmap(pages, systems, measures, items = bitmapSymbols(pages, systems)) {
+export function scoreFromBitmap(pages, systems, measures, items = bitmapSymbols(pages, systems), opts = {}) {
   const heads = items.filter(i => i.kind === 'head');
   if (heads.length < 8) return null;
-  const sc = scoreFromSymbols(pages, systems, measures, items, heads, { bitmap: true, heads: heads.length });
+  const sc = scoreFromSymbols(pages, systems, measures, items, heads, { bitmap: true, heads: heads.length }, opts);
   if (sc) sc.source = 'scan';
   return sc;
 }
@@ -54,10 +54,10 @@ export function bitmapSymbols(pages, systems) {
 function voteKeys(items, systems) {
   const hdr = new Map(); // `${si}:${k}` -> key item
   for (const it of items) if (it.kind === 'key' && it.hdr) hdr.set(it.si + ':' + it.staff, it);
-  // piano, organ, voice and piano: the staves of a system share the key. Accidentals are missed (merged, faint)
+  // a piano (or harp) grand staff: its two staves share the key. Accidentals are missed (merged, faint)
   // far more often than invented, so where they disagree on the number of sharps or flats, the larger one counts.
   systems.forEach((s, si) => {
-    if (s.staves.length < 2 || s.staves.length > 3) return;
+    if (s.staves.length !== 2) return; // a grand staff (3 staves can be a transposing instrument with piano)
     const ks = s.staves.map((_, k) => hdr.get(si + ':' + k)).filter(Boolean);
     if (ks.length < 2 || !(ks.every(x => x.a > 0) || ks.every(x => x.a < 0))) return;
     const most = ks.reduce((b, x) => (Math.abs(x.a) > Math.abs(b.a) ? x : b)).a;

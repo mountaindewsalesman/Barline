@@ -141,10 +141,10 @@ export async function audioChroma(samples, onProgress = () => {}) {
     let s = 0; for (let k = 0; k < 12; k++) { c[k] = Math.log1p(COMPRESS * c[k] / mx); s += c[k] * c[k]; }
     s = Math.sqrt(s) || 1; for (let k = 0; k < 12; k++) c[k] /= s;
   }
-  return { chroma, energy, n, onset: audioOnsets(bands, n) };
+  return { chroma, energy, n, onset: audioOnsets(bands, n), bands };
 }
 
-const BAND0 = 24, NBANDS = 96;
+export const BAND0 = 24, NBANDS = 96; // bands: semitones from MIDI 24 (C1), energy per frame
 const DECAY = Array.from({ length: 10 }, (_, k) => Math.sqrt(1 - k / 10));
 
 // Decaying locally-normalised onset features per pitch class (in the spirit of DLNCO, Ewert/Müller 2009).

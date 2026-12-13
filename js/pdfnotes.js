@@ -85,9 +85,9 @@ function clefBase(clef) {
 
 // Returns a score ({measures, notes, tempoMap, playOrder, fermatas, source:'pdf', stats}) or null
 // when the pages carry no recognisable music font.
-export function scoreFromPdfGlyphs(pages, systems, measures) {
+export function scoreFromPdfGlyphs(pages, systems, measures, opts = {}) {
   const r = glyphSymbols(pages, systems);
-  return r && scoreFromSymbols(pages, systems, measures, r.items, r.heads, { legacyOffset: r.offset, staffShifts: r.shift.size });
+  return r && scoreFromSymbols(pages, systems, measures, r.items, r.heads, { legacyOffset: r.offset, staffShifts: r.shift.size }, opts);
 }
 
 // Music-font characters -> symbols [{si, staff, kind, a, b, x, y, size, step}] (step: half-spaces above the bottom line)
@@ -133,7 +133,9 @@ function glyphSymbols(pages, systems) {
 // Symbols (from the music font, or found in the image by bitmapnotes.js) -> rough score.
 // items: every symbol; heads: the noteheads among them that count as notes (grace notes left out).
 // A {kind:'key', a: fifths} item gives a staff's key signature directly (else it is read from the accidentals).
-export function scoreFromSymbols(pages, systems, measures, items, heads, extraStats = {}) {
+// A staff's transposition (staff.transp set by hand, else staff.transpAuto found from the audio, in semitones from
+// written to sounding pitch) is applied to its notes. opts.keepStaff: notes keep staff: 'si:k'.
+export function scoreFromSymbols(pages, systems, measures, items, heads, extraStats = {}, opts = {}) {
   // 3. per system and staff: clefs and key signature
   const byStaff = new Map(); // `${si}:${k}` -> items sorted by x
   for (const it of items) { const key = it.si + ':' + it.staff; if (!byStaff.has(key)) byStaff.set(key, []); byStaff.get(key).push(it); }
@@ -242,7 +244,7 @@ export function scoreFromSymbols(pages, systems, measures, items, heads, extraSt
       const slot = h.staff + ':' + dn;
       if (acc.length) altered.set(slot, acc[acc.length - 1].a);
       if (altered.has(slot)) alter = altered.get(slot);
-      notes.push({ onsetQ: onsetOf(h.x), durQ: 0, pitch: dnToMidi(dn, alter), tied: false, staff: m.system + ':' + h.staff, x: h.x });
+      notes.push({ onsetQ: onsetOf(h.x), durQ: 0, pitch: dnToMidi(dn, alter) + (st.transp ?? st.transpAuto ?? 0), tied: false, staff: m.system + ':' + h.staff, x: h.x });
     }
     for (const f of items.filter(it => it.kind === 'fermata' && it.si === m.system && it.x >= m.x0 && it.x < m.x1)) {
       fermatas.push({ onsetQ: onsetOf(clusters.reduce((b, c) => Math.abs(c.x0 - f.x) < Math.abs(b.x0 - f.x) ? c : b).x0), durQ: 1 });
@@ -260,7 +262,7 @@ export function scoreFromSymbols(pages, systems, measures, items, heads, extraSt
       n.durQ = Math.max(0.05, Math.min(next ?? end, end) - n.onsetQ);
     }
   }
-  notes.forEach(n => { delete n.staff; delete n.x; });
+  notes.forEach(n => { if (!opts.keepStaff) delete n.staff; delete n.x; });
   notes.sort((a, b) => a.onsetQ - b.onsetQ || a.pitch - b.pitch);
 
   const score = { measures: out, notes, tempoMap: [{ q: 0, bpm: 100 }], tempo: 100, fermatas, source: 'pdf',

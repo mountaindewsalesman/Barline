@@ -90,9 +90,17 @@ The aligner needs the notes. In order of preference:
   against the recording: a short run read differently from its neighbours takes their key when that sounds better,
   and any run takes another key when that sounds clearly better; the alignment is then run again.
   The page view labels each staff with its clef and key (blue: read from the page, purple ♪: corrected from the audio,
-  orange ✎: set by hand). Click a label to set the clef or key yourself, for one line or for all following ones, then
-  auto-align again. Clefs are not checked against the audio: a wrong clef moves notes by a third, which often still
-  fits the harmony, so it cannot be told apart reliably. Check them on the page.
+  orange ✎: set by hand). Click a label to set the clef, key or transposition yourself, for one line or for all
+  following ones, then auto-align again.
+  Clefs are not corrected from the audio, only flagged: a wrong treble/bass clef moves notes by a sixth and more than
+  an octave, and comparing the notes' register with the recording's spectrum points to about half of the misread clefs,
+  but also to some correct ones (about one line in 30). Lines whose clef the audio doubts are marked in red with "?":
+  look at the clef on the page.
+* **Transposing instruments** (B♭ clarinet, horn in F, …). Neither PDFs nor scans name the instruments, so their notes
+  are read as written. After the first alignment, each staff's notes are compared with the recording at every
+  transposition, over the whole piece; a staff that clearly sounds in another key is transposed (and the alignment
+  run again), and its label says "in B♭". This works for scores whose lines all have the same staves. In scores
+  that hide empty staves, a staff's position no longer names one instrument: set transpositions by hand, or use MusicXML.
 * Otherwise, one of the options below.
 * **Existing MusicXML/MIDI** of the same edition (MuseScore, IMSLP, OpenScore, publisher files). If it comes from a
   different edition, the system breaks won't match. Auto-align still works if the measure counts match, so fix barlines by hand.
@@ -121,7 +129,7 @@ It is optional: Barline reads notes from PDFs and scans itself, and full OMR onl
 | `js/layout.js` | PDF/image loading (pdf.js), staff-line → staff → system → barline detection, fitting measures to MusicXML |
 | `js/pdfnotes.js` | reads notes from the music-font glyphs of notation-software PDFs |
 | `js/bitmapnotes.js` | reads notes from scanned pages (staff-line removal, noteheads, clefs, keys, accidentals, repeats) |
-| `js/scancheck.js` | checks key signatures read from a scan against the recording (chroma per aligned measure) |
+| `js/scancheck.js` | checks notes read from the pages against the recording: transpositions, key signatures, doubtful clefs |
 | `js/musicxml.js` | MusicXML / .mxl / MIDI parsing, repeat + volta + D.C./D.S. unfolding, tempo map |
 | `js/audio.js` | decoding, waveform, chroma and decaying onset features (audio and score side) |
 | `js/align.js` | multiscale DTW with a tempo-steadiness penalty, measure-time extraction |

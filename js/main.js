@@ -1,7 +1,7 @@
 import { loadScoreFiles, analyzePage, buildLayout, fitMeasuresToScore } from './layout.js';
 import { scoreFromPdfGlyphs, noteheadBoxes } from './pdfnotes.js';
 import { bitmapSymbols, scoreFromBitmap, scanHeadBoxes, withStaffFixes, headerOf } from './bitmapnotes.js';
-import { checkScanWithAudio } from './scancheck.js';
+import { checkWithAudio, transpName } from './scancheck.js';
 import { loadMusicXMLFile, parseMIDI } from './musicxml.js';
 import { decodeAudioFile, waveformPeaks } from './audio.js';
 import { alignScoreToAudio } from './align.js';
@@ -166,13 +166,13 @@ $('bFit').onclick = () => {
 // (or, for scans, from the noteheads, clefs and keys found in the page images: see bitmapnotes.js)
 const fromPages = s => !!s && (s.source === 'pdf' || s.source === 'scan');
 let scanCache = { key: '', items: null }; // symbols found in the images depend on the systems only
-function pdfScore() {
+function pdfScore(opts = {}) {
   if (!project.measures.length) return null;
-  const glyph = project.pages.some(p => p.glyphs && p.glyphs.length) ? scoreFromPdfGlyphs(project.pages, project.systems, project.measures) : null;
+  const glyph = project.pages.some(p => p.glyphs && p.glyphs.length) ? scoreFromPdfGlyphs(project.pages, project.systems, project.measures, opts) : null;
   if (glyph) return glyph;
   const key = JSON.stringify(project.systems.map(s => [s.page, s.x0, s.x1, s.y0, s.y1, s.staves.map(t => [t.top, t.bottom])]));
   if (scanCache.key !== key) scanCache = { key, items: bitmapSymbols(project.pages, project.systems) };
-  return scoreFromBitmap(project.pages, project.systems, project.measures, withStaffFixes(scanCache.items, project.systems));
+  return scoreFromBitmap(project.pages, project.systems, project.measures, withStaffFixes(scanCache.items, project.systems), opts);
 }
 // clefs and keys read from a scan, per staff (for the page view), or null when the notes do not come from a scan
 function scanHeaders() {
@@ -193,25 +193,31 @@ $('bAlign').onclick = async () => {
     const range = { start: project.startTime || 0, end: project.userEnd ? project.endTime : Infinity };
     let res = await alignScoreToAudio(sc, audioBuffer, status, range);
     pushUndo();
-    // notes read from a scan: check the clefs and key signatures against the recording, and align again
-    // with the corrected ones (set by hand in the page view: kept)
+    // notes read from the pages (scan or notation-software PDF): check transpositions, and for scans the key
+    // signatures and clefs, against the recording; then align again with the corrections (set by hand: kept)
     let fixes = '';
-    if (sc.source === 'scan' && scanCache.items) {
-      status('Checking clefs and key signatures against the recording…');
+    if (fromPages(sc)) {
+      status('Checking the notes read from the pages against the recording…');
       await new Promise(r => setTimeout(r, 20));
-      const chk = checkScanWithAudio(project.pages, project.systems, project.measures, withStaffFixes(scanCache.items, project.systems),
-        res.events.filter(e => e.measure < project.measures.length), res.chroma,
-        { fixed: (si, k, kind) => project.systems[si].staves[k][kind] != null });
+      const scan = sc.source === 'scan' && scanCache.items;
+      const chk = checkWithAudio({ pages: project.pages, systems: project.systems, measures: project.measures, events: res.events, chroma: res.chroma, bands: res.bands,
+        build: () => pdfScore({ keepStaff: true }), items: scan ? withStaffFixes(scanCache.items, project.systems) : null,
+        fixed: (si, k, kind) => project.systems[si].staves[k][kind] != null });
       for (const c of chk.keys) project.systems[c.si].staves[c.staff].keyAuto = c.key;
-      for (const c of chk.clefs) project.systems[c.si].staves[c.staff].clefAuto = c.clef;
-      if (chk.keys.length || chk.clefs.length) {
-        const nk = new Set(chk.keys.map(c => c.si + ':' + c.staff)).size, nc = chk.clefs.length;
-        fixes = `corrected from the audio: ${[nc ? `${nc} clef${nc > 1 ? 's' : ''}` : '', nk ? `${nk} key signature${nk > 1 ? 's' : ''}` : ''].filter(Boolean).join(' and ')}, see the page view`;
+      for (const s of project.systems) for (const st of s.staves) delete st.clefDoubt;
+      for (const c of chk.clefDoubts) project.systems[c.si].staves[c.staff].clefDoubt = c.clef;
+      if (chk.keys.length || chk.transp.length) {
+        const nk = new Set(chk.keys.map(c => c.si + ':' + c.staff)).size;
+        const parts = [nk ? `${nk} key signature${nk > 1 ? 's' : ''}` : '',
+          ...chk.transp.map(c => c.d ? `staff ${c.staff + 1} is a transposing instrument in ${transpName(c.d)}` : `staff ${c.staff + 1} is not transposing`)];
+        fixes = `corrected from the audio: ${parts.filter(Boolean).join(', ')}${scan ? ', see the page view' : ''}`;
         score = pdfScore();
         res = await alignScoreToAudio(score, audioBuffer, status, range);
       }
+      const nd = chk.clefDoubts.length;
+      if (nd) fixes += `${fixes ? '; ' : ''}${nd} clef${nd > 1 ? 's' : ''} worth checking (marked ? on the page)`;
     }
-    res.chroma = null;
+    res.chroma = res.bands = null;
     project.events = res.events.filter(e => e.measure < project.measures.length);
     if (!project.userEnd) project.endTime = Math.min(audioBuffer.duration, res.musicEnd + 1.5);
     const extra = [fixes, res.pauses.length ? `${res.pauses.length} pause${res.pauses.length > 1 ? 's' : ''} found` : '', res.musicEnd < res.audioEnd - 3 ? `music ends at ${fmt(res.musicEnd)}` : ''].filter(Boolean).join(', ');
@@ -358,6 +364,8 @@ const pc = $('pageCanvas'), pctx = pc.getContext('2d');
 const CLEF_NAME = { G: 'treble', F: 'bass', C: 'alto', C4: 'tenor' };
 const keyName = v => (v === 0 ? 'no ♯/♭' : Math.abs(v) + (v > 0 ? '♯' : '♭'));
 let staffLabels = [];
+const TRANSP = [0, -2, -3, -7, 3, -9, 2, -5, -14, -12, 12];
+const trName = v => (v === 0 ? 'as written' : `in ${transpName(v)} (${v > 0 ? '+' : '−'}${Math.abs(v)})`);
 let pageScale = 1;
 function fitPageZoom() { drawPage(); }
 function drawPage() {
@@ -413,12 +421,14 @@ function drawPage() {
     if (s.page !== curPage) return;
     s.staves.forEach((st, k) => {
       const r = hdr.get(si + ':' + k); if (!r) return;
-      const how = st.clef != null || st.key != null ? 'user' : st.clefAuto != null || st.keyAuto != null ? 'auto' : 'read';
-      const txt = `${CLEF_NAME[st.clef ?? st.clefAuto ?? r.clef] || r.clef} · ${keyName(st.key ?? st.keyAuto ?? r.key ?? 0)}${how === 'user' ? ' ✎' : how === 'auto' ? ' ♪' : ''}`;
+      const how = st.clef != null || st.key != null || st.transp != null ? 'user' : st.clefAuto != null || st.keyAuto != null || st.transpAuto != null ? 'auto' : 'read';
+      const tr = st.transp ?? st.transpAuto ?? 0;
+      const doubt = st.clef == null && st.clefDoubt;
+      const txt = `${CLEF_NAME[st.clef ?? st.clefAuto ?? r.clef] || r.clef}${doubt ? '?' : ''} · ${keyName(st.key ?? st.keyAuto ?? r.key ?? 0)}${tr ? ` · in ${transpName(tr)}` : ''}${how === 'user' ? ' ✎' : how === 'auto' ? ' ♪' : ''}`;
       pctx.font = `${11 * lw}px sans-serif`;
       const w = pctx.measureText(txt).width + 8 * lw, x = s.x0 + 2 * lw, y = st.bottom + 3 * lw, h = 15 * lw;
       pctx.fillStyle = 'rgba(255,255,255,0.85)'; pctx.fillRect(x, y, w, h);
-      pctx.fillStyle = how === 'user' ? '#c25e00' : how === 'auto' ? '#7a3cc9' : '#2f6fdf';
+      pctx.fillStyle = doubt ? '#d0103a' : how === 'user' ? '#c25e00' : how === 'auto' ? '#7a3cc9' : '#2f6fdf';
       pctx.strokeStyle = pctx.fillStyle; pctx.lineWidth = lw; pctx.strokeRect(x, y, w, h);
       pctx.fillText(txt, x + 4 * lw, y + 11 * lw);
       staffLabels.push({ si, k, x0: x, y0: y, x1: x + w, y1: y + h });
@@ -461,26 +471,28 @@ function openStaffFix(lab, ev) {
   const box = document.createElement('div'); box.id = 'staffFix';
   const autoC = st.clefAuto ?? r.clef, autoK = st.keyAuto ?? r.key ?? 0;
   const opt = (v, txt, sel) => `<option value="${v}"${sel ? ' selected' : ''}>${txt}</option>`;
-  box.innerHTML = `<div class="sfTitle">Line S${lab.si + 1}, staff ${lab.k + 1}</div>
+  box.innerHTML = `<div class="sfTitle">Line S${lab.si + 1}, staff ${lab.k + 1}</div>${st.clef == null && st.clefDoubt ? `<div class="sfNote">The recording fits a ${CLEF_NAME[st.clefDoubt]} clef better here: check the clef on the page.</div>` : ''}
     <label>Clef <select id="sfClef">${opt('', `auto (${CLEF_NAME[autoC] || autoC}${st.clefAuto != null ? ', from audio' : ''})`, st.clef == null)}${Object.entries(CLEF_NAME).map(([v, n]) => opt(v, n, st.clef === v)).join('')}</select></label>
     <label>Key <select id="sfKey">${opt('', `auto (${keyName(autoK)}${st.keyAuto != null ? ', from audio' : ''})`, st.key == null)}${Array.from({ length: 15 }, (_, i) => 7 - i).map(v => opt(v, keyName(v), st.key === v)).join('')}</select></label>
+    <label title="Written to sounding pitch: B♭ clarinet or trumpet −2, A clarinet −3, horn in F −7, alto sax −9, tenor sax −14">Sounds <select id="sfTr">${opt('', `auto (${trName(st.transpAuto ?? 0)}${st.transpAuto != null ? ', from audio' : ''})`, st.transp == null)}${TRANSP.map(v => opt(v, trName(v), st.transp === v)).join('')}</select></label>
     <label class="sfAll"><input type="checkbox" id="sfFwd"> also for the following lines of this staff</label>`;
   box.style.left = Math.min(innerWidth - 260, ev.clientX + 8) + 'px'; box.style.top = Math.min(innerHeight - 140, ev.clientY + 8) + 'px';
   document.body.appendChild(box);
   const apply = () => {
     pushUndo();
-    const c = $('sfClef').value, kv = $('sfKey').value;
+    const c = $('sfClef').value, kv = $('sfKey').value, tv = $('sfTr').value;
     const targets = $('sfFwd').checked ? project.systems.slice(lab.si).map(s => s.staves[lab.k]).filter(Boolean) : [st];
     for (const t of targets) {
       if (c) t.clef = c; else delete t.clef;
       if (kv !== '') t.key = +kv; else delete t.key;
+      if (tv !== '') t.transp = +tv; else delete t.transp;
     }
     if (fromPages(score)) score = pdfScore();
     status(`Line S${lab.si + 1}, staff ${lab.k + 1}: ${c ? CLEF_NAME[c] + ' clef' : 'clef as read'}, ${kv !== '' ? keyName(+kv) : 'key as read'}${targets.length > 1 ? ` (and ${targets.length - 1} following lines)` : ''}. Auto-align again to use it.`);
     changed();
   };
-  $('sfClef').onchange = apply; $('sfKey').onchange = apply;
-  $('sfFwd').onchange = () => { if ($('sfClef').value || $('sfKey').value !== '') apply(); };
+  $('sfClef').onchange = apply; $('sfKey').onchange = apply; $('sfTr').onchange = apply;
+  $('sfFwd').onchange = () => { if ($('sfClef').value || $('sfKey').value !== '' || $('sfTr').value !== '') apply(); };
 }
 function closeStaffFix() { const b = $('staffFix'); if (b) b.remove(); }
 document.addEventListener('mousedown', ev => { const b = $('staffFix'); if (b && !b.contains(ev.target)) closeStaffFix(); }, true);

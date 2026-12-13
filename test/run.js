@@ -47,7 +47,7 @@ function report(r, truth) {
   if (process.env.BC) await p.addInitScript(`window.__bc = ${process.env.BC}`);
   await p.goto(`http://localhost:${PORT}/test/harness.html`); await p.waitForFunction('window.ready'); if (process.env.NOVEC) await p.evaluate(() => { window.NOVEC = true; }); if (process.env.DETAIL) await p.evaluate(() => { window.DETAIL = true; });
   if (process.env.CHKLOG) await p.evaluate(() => { globalThis.SF_CHK_LOG = 1; });
-  if (process.env.INJECT) await p.evaluate(() => { window.INJECT = true; }); if (process.env.NOCHECK) await p.evaluate(() => { window.NOCHECK = true; }); // NOVEC=1: image detection only
+  if (process.env.INJECT) await p.evaluate(v => { window.INJECT = v; }, process.env.INJECT); if (process.env.NOCHECK) await p.evaluate(() => { window.NOCHECK = true; }); // NOVEC=1: image detection only
   const [cmd, ...args] = process.argv.slice(2);
   try {
     if (cmd === 'align') {
