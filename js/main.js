@@ -9,7 +9,7 @@ import { exportVideo, chooseFormat } from './export.js';
 const $ = id => document.getElementById(id);
 
 // ------------------------------------------------------------------ state
-export const project = { pages: [], systems: [], measures: [], events: [], layouts: [], endTime: 0, settings: { ...DEFAULT_SETTINGS } };
+export const project = { pages: [], systems: [], measures: [], events: [], layouts: [], startTime: 0, endTime: 0, userEnd: false, settings: { ...DEFAULT_SETTINGS } };
 let score = null;            // symbolic score from MusicXML / MIDI
 let audioBuffer = null, peaks = null;
 const renderer = new Renderer(project);
@@ -25,9 +25,9 @@ const duration = () => project.endTime || (audioBuffer ? audioBuffer.duration : 
 
 // ------------------------------------------------------------------ undo
 const undoStack = [], redoStack = [];
-const snapshot = () => JSON.stringify({ s: project.systems, m: project.measures, e: project.events, l: project.layouts });
+const snapshot = () => JSON.stringify({ s: project.systems, m: project.measures, e: project.events, l: project.layouts, st: project.startTime, et: project.endTime, ue: project.userEnd });
 function pushUndo() { undoStack.push(snapshot()); if (undoStack.length > 200) undoStack.shift(); redoStack.length = 0; }
-function restore(snap) { const o = JSON.parse(snap); project.systems = o.s; project.measures = o.m; project.events = o.e; project.layouts = o.l || []; selSet = new Set(); selEvent = -1; changed(); }
+function restore(snap) { const o = JSON.parse(snap); project.systems = o.s; project.measures = o.m; project.events = o.e; project.layouts = o.l || []; if (o.et !== undefined) { project.startTime = o.st || 0; project.endTime = o.et; project.userEnd = !!o.ue; } selSet = new Set(); selEvent = -1; changed(); }
 function undo() { if (!undoStack.length) return; redoStack.push(snapshot()); restore(undoStack.pop()); }
 function redo() { if (!redoStack.length) return; undoStack.push(snapshot()); restore(redoStack.pop()); }
 
@@ -93,7 +93,7 @@ $('fAudio').onchange = async e => {
     stop();
     audioBuffer = await decodeAudioFile(f, p => status(`Decoding audio… ${Math.round(p * 100)}%`));
     peaks = waveformPeaks(audioBuffer);
-    project.endTime = audioBuffer.duration;
+    project.startTime = 0; project.endTime = audioBuffer.duration; project.userEnd = false;
     tl.t0 = 0; tl.pps = Math.max(5, tl.width() / audioBuffer.duration);
     status(`Audio loaded: ${f.name}${/^video\//.test(f.type) || /\.(mp4|mov|m4v|mkv|webm|avi)$/i.test(f.name) ? ' (audio track from the video)' : ''}`);
     changed();
@@ -159,15 +159,26 @@ $('bAlign').onclick = async () => {
     const sc = alignmentScore();
     if (!sc) throw new Error('no MusicXML/MIDI loaded and no notes could be read from the PDF');
     if (sc.source === 'pdf') score = sc;
-    const res = await alignScoreToAudio(sc, audioBuffer, status);
+    // In/Out points limit the audio that is aligned (the end only when it was set by hand)
+    const res = await alignScoreToAudio(sc, audioBuffer, status, { start: project.startTime || 0, end: project.userEnd ? project.endTime : Infinity });
     pushUndo();
     project.events = res.events.filter(e => e.measure < project.measures.length);
-    project.endTime = Math.min(audioBuffer.duration, res.audioEnd + 1);
-    status(`Aligned ${project.events.length} measures in ${((performance.now() - t0) / 1000).toFixed(1)} s. Play it back and drag markers to fix mistakes.`);
+    if (!project.userEnd) project.endTime = Math.min(audioBuffer.duration, res.musicEnd + 1.5);
+    const extra = [res.pauses.length ? `${res.pauses.length} pause${res.pauses.length > 1 ? 's' : ''} found` : '', res.musicEnd < res.audioEnd - 3 ? `music ends at ${fmt(res.musicEnd)}` : ''].filter(Boolean).join(', ');
+    status(`Aligned ${project.events.length} measures in ${((performance.now() - t0) / 1000).toFixed(1)} s${extra ? ' (' + extra + ')' : ''}. Play it back and drag markers to fix mistakes.`);
     changed();
   } catch (err) { console.error(err); status('Alignment failed: ' + err.message); }
   $('bAlign').disabled = false;
 };
+
+function setInOut(isIn) {
+  pushUndo();
+  if (isIn) project.startTime = Math.max(0, Math.min(curTime, duration() - 0.5));
+  else { project.endTime = Math.max(curTime, (project.startTime || 0) + 0.5); project.userEnd = true; }
+  changed();
+}
+$('bIn').onclick = () => setInOut(true);
+$('bOut').onclick = () => setInOut(false);
 
 $('bSpread').onclick = () => {
   if (!project.measures.length) return;
@@ -520,7 +531,19 @@ function drawTimeline() {
       const h = Math.sqrt(m) * wh; c.fillRect(x, wy - h, 1, h * 2 || 1);
     }
   }
-  if (project.endTime) { const x = tx(project.endTime); c.fillStyle = '#0006'; c.fillRect(x, RULER, W - x, H); }
+  // outside the In/Out points (not aligned, not in the video)
+  c.fillStyle = '#0008';
+  if (project.endTime) { const x = tx(project.endTime); c.fillRect(x, RULER, W - x, H); }
+  if (project.startTime > 0) { const x = tx(project.startTime); c.fillRect(0, RULER, x, H); }
+  // measure ends before a pause: hatched until the next marker, with a grey tick that can be dragged
+  project.events.forEach((e, k) => {
+    if (!(e.end > e.t)) return;
+    const a = tx(e.end), nx = project.events[k + 1]?.t ?? project.endTime ?? e.end + 1, b = tx(nx);
+    if (b < 0 || a > W || b <= a) return;
+    c.fillStyle = 'rgba(160,160,170,0.18)'; c.fillRect(a, RULER, b - a, H - RULER);
+    c.strokeStyle = '#b8bcc8'; c.lineWidth = 2; c.setLineDash([3, 3]); c.beginPath(); c.moveTo(Math.round(a) + 0.5, RULER); c.lineTo(Math.round(a) + 0.5, H); c.stroke(); c.setLineDash([]);
+    if (b - a > 40) { c.fillStyle = '#b8bcc8'; c.font = '10px sans-serif'; c.fillText('pause', a + 4, RULER + 12); }
+  });
   // markers
   const visits = project.events.length ? computeVisits(project) : [];
   const sysStart = new Set(visits.map(v => v.firstEvent));
@@ -554,6 +577,11 @@ function markerAt(x) {
   project.events.forEach((e, k) => { const d = Math.abs(tx(e.t) - x); if (d < bd) { bd = d; best = k; } });
   return best;
 }
+function endAt(x) {
+  let best = -1, bd = 5;
+  project.events.forEach((e, k) => { if (!(e.end > e.t)) return; const d = Math.abs(tx(e.end) - x); if (d < bd) { bd = d; best = k; } });
+  return best;
+}
 function layoutAt(x) {
   let best = -1, bd = 8;
   project.layouts.forEach((L, i) => { const d = x - tx(L.t); if (d > -4 && d < 60 && Math.abs(d) < bd + 50) { if (best < 0 || Math.abs(d) < bd) { bd = Math.abs(d); best = i; } } });
@@ -567,6 +595,8 @@ tc.addEventListener('mousedown', ev => {
     tl.drag = { type: 'pan', x, t0: tl.t0 }; return;
   }
   selLayout = -1;
+  const ek = endAt(x);
+  if (ek >= 0 && markerAt(x) < 0) { tl.drag = { type: 'end', k: ek, moved: false }; return; }
   const k = markerAt(x);
   if (k >= 0) {
     if (ev.ctrlKey || ev.metaKey) { // toggle
@@ -608,14 +638,21 @@ window.addEventListener('mousemove', ev => {
       const first = d.ks[0], last = d.ks[d.ks.length - 1], anchor = d.k === first ? base.get(last) : base.get(first);
       const span = base.get(d.k) - anchor, target = Math.min(hi(d.k), Math.max(lo(d.k), tt(x)));
       let f = span ? (target - anchor) / span : 1; f = Math.max(0.05, f);
-      for (const i of d.ks) E[i].t = anchor + (base.get(i) - anchor) * f;
+      for (const i of d.ks) { const t = anchor + (base.get(i) - anchor) * f; if (E[i].end > E[i].t) E[i].end += t - E[i].t; E[i].t = t; }
     } else {
       let dt = tt(x) - tt(d.x0), dlo = -Infinity, dhi = Infinity;
       for (const i of d.ks) { dlo = Math.max(dlo, lo(i) - base.get(i)); dhi = Math.min(dhi, hi(i) - base.get(i)); }
       dt = Math.min(dhi, Math.max(dlo, dt));
-      for (const i of d.ks) E[i].t = base.get(i) + dt;
+      for (const i of d.ks) { const t = base.get(i) + dt; if (E[i].end > E[i].t) E[i].end += t - E[i].t; E[i].t = t; }
     }
     renderer.invalidate(); drawTimeline(); drawPreview(); updateInspector();
+  }
+  else if (tl.drag.type === 'end') {
+    const d = tl.drag, E = project.events, e = E[d.k];
+    if (!d.moved) { pushUndo(); d.moved = true; }
+    const nx = E[d.k + 1]?.t ?? Math.max(project.endTime || 0, e.t + 1);
+    e.end = Math.min(nx, Math.max(e.t + 0.06, tt(x)));
+    renderer.invalidate(); drawTimeline(); drawPreview();
   }
   else if (tl.drag.type === 'band') {
     const d = tl.drag; d.x1 = x;
@@ -625,7 +662,7 @@ window.addEventListener('mousemove', ev => {
     updateInspector(); drawTimeline();
   }
 });
-window.addEventListener('mouseup', () => { const d = tl.drag; tl.drag = null; if (d && (d.type === 'marker' || d.type === 'layout') && d.moved) changed(); else if (d && d.type === 'band') drawTimeline(); });
+window.addEventListener('mouseup', () => { const d = tl.drag; tl.drag = null; if (d && (d.type === 'marker' || d.type === 'layout' || d.type === 'end') && d.moved) changed(); else if (d && d.type === 'band') drawTimeline(); });
 tc.addEventListener('wheel', ev => {
   ev.preventDefault();
   const r = tc.getBoundingClientRect(), x = ev.clientX - r.left;
@@ -717,7 +754,15 @@ window.addEventListener('keydown', ev => {
       if (i > 0 && !sel.has(i - 1)) dt = Math.max(dt, E[i - 1].t + 0.01 - E[i].t); else if (i === 0) dt = Math.max(dt, -E[i].t);
       if (i + 1 < E.length && !sel.has(i + 1)) dt = Math.min(dt, E[i + 1].t - 0.01 - E[i].t);
     }
-    for (const i of ks) E[i].t += dt;
+    for (const i of ks) { E[i].t += dt; if (E[i].end > E[i].t - dt) E[i].end += dt; }
+    changed();
+  }
+  else if (k === '[' || k === ']') setInOut(k === '[');
+  else if ((k === 'e' || k === 'E') && !ev.ctrlKey && !ev.metaKey) {
+    // the measure under the playhead ends here (a pause follows); Shift+E removes its end
+    const E = project.events, i = eventIndexAt(E, curTime); if (i < 0) return;
+    pushUndo();
+    if (ev.shiftKey) delete E[i].end; else if (curTime > E[i].t + 0.05) E[i].end = curTime;
     changed();
   }
   else if (k === 'Escape' && selSet.size) { selSet = new Set(); selEvent = -1; updateInspector(); drawTimeline(); }
@@ -737,7 +782,7 @@ $('bExport').onclick = async () => {
   $('bExport').disabled = true; $('bCancel').classList.remove('hidden'); $('exportProg').classList.remove('hidden');
   const t0 = performance.now();
   try {
-    const end = $('sRange').value === 'test' ? Math.min(duration(), 20) : duration();
+    const start = Math.min(project.startTime || 0, duration() - 0.5), end = $('sRange').value === 'test' ? Math.min(duration(), start + 20) : duration();
     // Chrome/Edge: write straight to a file the user picks (constant memory for long pieces)
     let fileHandle = null;
     if (window.showSaveFilePicker) {
@@ -747,7 +792,7 @@ $('bExport').onclick = async () => {
       } catch (e) { if (e.name === 'AbortError') throw new Error('Export cancelled'); fileHandle = null; }
     }
     const { blob, file, ext, vcodec, acodec } = await exportVideo({
-      renderer, project, audioBuffer, start: 0, end, signal: abortCtl.signal, fileHandle,
+      renderer, project, audioBuffer, start, end, signal: abortCtl.signal, fileHandle,
       onProgress: (p, msg) => { $('exportProg').value = p; $('exportStat').textContent = msg; },
     });
     if (blob) { const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `score-follow.${ext}`; a.click(); }
@@ -761,7 +806,7 @@ $('bCancel').onclick = () => abortCtl && abortCtl.abort();
 // ------------------------------------------------------------------ project save / load
 $('bSave').onclick = async () => {
   const pages = project.pages.map(p => ({ name: p.name, data: p.canvas.toDataURL('image/png'), glyphs: p.glyphs || [], segs: p.segs || [] }));
-  const data = { app: 'barline', version: 1, settings: S, systems: project.systems, measures: project.measures, events: project.events, layouts: project.layouts, endTime: project.endTime, score, pages };
+  const data = { app: 'barline', version: 1, settings: S, systems: project.systems, measures: project.measures, events: project.events, layouts: project.layouts, startTime: project.startTime, endTime: project.endTime, userEnd: project.userEnd, score, pages };
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: 'application/json' }));
   a.download = 'project.barline.json'; a.click();
@@ -777,7 +822,7 @@ $('fProject').onchange = async e => {
       canvas.getContext('2d').drawImage(img, 0, 0); return { name: p.name, canvas, glyphs: p.glyphs || [], segs: p.segs || [] };
     }));
     Object.assign(S, data.settings);
-    project.systems = data.systems; project.measures = data.measures; project.events = data.events; project.layouts = data.layouts || []; project.endTime = data.endTime;
+    project.systems = data.systems; project.measures = data.measures; project.events = data.events; project.layouts = data.layouts || []; project.endTime = data.endTime; project.startTime = data.startTime || 0; project.userEnd = !!data.userEnd;
     score = data.score || null;
     curPage = 0; undoStack.length = 0;
     bindSettings(); settingsChanged(); changed();

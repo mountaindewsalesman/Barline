@@ -33,7 +33,10 @@ export function eventIndexAt(events, t) {
 
 export function eventEnd(project, k) {
   const ev = project.events;
-  return k + 1 < ev.length ? ev[k + 1].t : Math.max(ev[k].t + 0.5, project.endTime || ev[k].t + 2);
+  const nx = k + 1 < ev.length ? ev[k + 1].t : Math.max(ev[k].t + 0.5, project.endTime || ev[k].t + 2);
+  // e.end: the measure finished before a pause (or the end); the cursor waits at its barline until the next one
+  const end = ev[k].end;
+  return end > ev[k].t + 0.05 && end < nx ? end : nx;
 }
 
 // position in the score at time t: { k, measure, frac }

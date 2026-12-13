@@ -8,6 +8,12 @@ const STATS = { cells: 0 }; // DTW cells evaluated (for the performance report)
 const STEP_PEN = () => globalThis.SF_STEP_PEN ?? 0.3;
 const FERMATA_HOLD = () => globalThis.SF_FERMATA_HOLD ?? 0; // fraction of the step penalty kept while a fermata is held
 const FERMATA_MAX = () => globalThis.SF_FERMATA_MAX ?? 1;   // seconds of free holding per fermata step run
+// Open ends: while the score waits on its first or last frame, audio costs at most this much per frame, so
+// talking, tuning, applause or an encore before/after the piece is skipped instead of being matched to bars.
+const OPEN_CAP = () => globalThis.SF_OPEN_CAP ?? 0.5;
+const GAP_MIN = () => globalThis.SF_GAP_MIN ?? 3;     // seconds of silence that count as a pause (between movements)
+const GAP_KEEP = 1;    // seconds of silence kept at each side of a pause (a written rest under a fermata still finds audio)
+const SILENT = 0.03;                                   // silence threshold, relative to the loud (95th percentile) level
 
 // cost between score frame i and audio frame j: cosine distance of chroma + Euclidean distance of onset features
 function makeCost(X, Y) {
@@ -47,7 +53,7 @@ function downsample(feat, n, factor) {
 // holdPenalty (per score row, optional) replaces it for steps where only the audio advances
 // (the score holds still): lowered at fermatas, but only for the first `maxFreeHold` columns of a
 // hold, so a held chord cannot swallow a long stretch of similar-sounding music.
-function dtw(cost, n, m, band, penalty = 0, holdPenalty = null, maxFreeHold = Infinity) {
+function dtw(cost, n, m, band, penalty = 0, holdPenalty = null, maxFreeHold = Infinity, openCap = Infinity) {
   const lo = new Int32Array(n), hi = new Int32Array(n), off = new Int32Array(n + 1);
   for (let i = 0; i < n; i++) { const [a, b] = band(i); lo[i] = Math.max(0, a); hi[i] = Math.min(m - 1, b); off[i + 1] = off[i] + (hi[i] - lo[i] + 1); }
   STATS.cells += off[n];
@@ -64,7 +70,7 @@ function dtw(cost, n, m, band, penalty = 0, holdPenalty = null, maxFreeHold = In
       if (i > 0 && j > 0) { const p = at(i - 1, j - 1); if (p >= 0 && D[p] + 2 * c < best) { best = D[p] + 2 * c; dir = 0; } }
       let up = -1;
       if (i > 0) { const p = at(i - 1, j); if (p >= 0 && D[p] + c + pen < best) { best = D[p] + c + pen; dir = 1; up = p; } }
-      if (j > 0) { const p = idx - 1; if (j - 1 >= lo[i]) { const h = run[p] < maxFreeHold ? hold : pen; if (D[p] + c + h < best) { best = D[p] + c + h; dir = 2; } } }
+      if (j > 0) { const p = idx - 1; if (j - 1 >= lo[i]) { const open = (i === 0 || i === n - 1) && openCap < Infinity, h = open ? 0 : run[p] < maxFreeHold ? hold : pen, ch = open ? Math.min(c, openCap) : c; if (D[p] + ch + h < best) { best = D[p] + ch + h; dir = 2; } } }
       D[idx] = best; P[idx] = dir; run[idx] = dir === 2 ? Math.min(65535, run[idx - 1] + 1) : dir === 1 ? run[up] : 0; // only a diagonal step ends a hold
     }
   }
@@ -86,7 +92,7 @@ function alignFeatures(X, n, Y, m, hold, pen = STEP_PEN()) {
   const F = 4;
   const xs = downsample(X.c, n, F), ys = downsample(Y.c, m, F);
   const coarseHold = new Float32Array(xs.n).map((_, i) => { let p = Infinity; for (let k = i * F; k < Math.min(n, i * F + F); k++) p = Math.min(p, hold[k]); return p * F; });
-  const coarse = dtw(makeCost({ c: xs.f, o: null }, { c: ys.f, o: null }), xs.n, ys.n, () => [0, ys.n - 1], pen * F, coarseHold, Math.round(FERMATA_MAX() * FPS / F));
+  const coarse = dtw(makeCost({ c: xs.f, o: null }, { c: ys.f, o: null }), xs.n, ys.n, () => [0, ys.n - 1], pen * F, coarseHold, Math.round(FERMATA_MAX() * FPS / F), OPEN_CAP());
   // band for the fine pass: coarse path cells widened by a radius
   const R = 3;
   const cLo = new Int32Array(xs.n).fill(1e9), cHi = new Int32Array(xs.n).fill(-1);
@@ -96,7 +102,7 @@ function alignFeatures(X, n, Y, m, hold, pen = STEP_PEN()) {
     let a = 1e9, b = -1;
     for (let k = Math.max(0, ci - R); k <= Math.min(xs.n - 1, ci + R); k++) { a = Math.min(a, cLo[k]); b = Math.max(b, cHi[k]); }
     return [(a - R) * F, (b + R + 1) * F - 1];
-  }, pen, hold, Math.round(FERMATA_MAX() * FPS));
+  }, pen, hold, Math.round(FERMATA_MAX() * FPS), OPEN_CAP());
 }
 
 const REFINE = () => globalThis.SF_REFINE ?? true;
@@ -117,6 +123,8 @@ function warpPerformance(perf, f) {
 function rowStarts(path, n) {
   const r = new Float32Array(n).fill(-1);
   for (const [i, j] of path) if (r[i] < 0) r[i] = j;
+  // the score's first frame: where the path leaves it (audio before that was skipped as not part of the piece)
+  for (const [i, j] of path) if (i === 0) r[0] = j; else break;
   return r;
 }
 
@@ -136,6 +144,20 @@ function smoothMonotone(a, W) {
   return out;
 }
 
+// longest stretch of the score (nominal seconds) with no note sounding, x2.5 when a fermata lies on it
+function longestRest(perf) {
+  const iv = perf.notes.map(nt => [nt.t, nt.t + nt.dur]).sort((a, b) => a[0] - b[0]);
+  let best = 0, end = iv.length ? iv[0][1] : 0;
+  for (const [a, b] of iv) {
+    if (a > end) {
+      const ferm = perf.fermatas.some(f => f.end >= end - 1e-3 && f.t <= a + 1e-3);
+      best = Math.max(best, (a - end) * (ferm ? 2.5 : 1));
+    }
+    end = Math.max(end, b);
+  }
+  return best;
+}
+
 function holdPenalties(perf, n, pen) {
   const hold = new Float32Array(n).fill(pen);
   const lastStart = perf.measureStarts[perf.measureStarts.length - 1].t;
@@ -148,7 +170,8 @@ function holdPenalties(perf, n, pen) {
 
 // Runs the full alignment. Returns playback events [{measure, t}] in audio seconds
 // (measure = index into the *score* measures).
-export async function alignScoreToAudio(score, audioBuffer, onProgress = () => {}) {
+// range: { start, end } in seconds limits the audio that is aligned (the rest is ignored).
+export async function alignScoreToAudio(score, audioBuffer, onProgress = () => {}, range = {}) {
   const T = { t0: performance.now() }, lap = k => { T[k] = Math.round(performance.now() - T.t0); T.t0 = performance.now(); };
   STATS.cells = 0;
   onProgress('Resampling audio…');
@@ -157,19 +180,35 @@ export async function alignScoreToAudio(score, audioBuffer, onProgress = () => {
   onProgress('Computing audio chroma…');
   const A = await audioChroma(samples, p => onProgress(`Computing audio chroma… ${Math.round(p * 100)}%`));
 
-  // trim leading / trailing silence so the path is not forced through it
-  const ref = percentile(A.energy, 0.95);
-  let first = 0, last = A.n - 1;
-  while (first < A.n - 1 && A.energy[first] < ref * 0.03) first++;
-  while (last > first && A.energy[last] < ref * 0.03) last--;
+  // the part of the recording to align, without leading / trailing silence
+  const r0 = Math.max(0, Math.round((range.start || 0) * FPS)), r1 = Math.min(A.n - 1, Math.floor((range.end ?? Infinity) * FPS));
+  const ref = percentile(A.energy.subarray(r0, r1 + 1), 0.95);
+  const silent = f => A.energy[f] < ref * SILENT;
+  let first = r0, last = r1;
+  while (first < r1 && silent(first)) first++;
+  while (last > first && silent(last)) last--;
+  // pauses (between movements, before an encore): silence the score cannot explain is cut out of the audio that is
+  // aligned, so no measure is stretched across it. Silence the score's own rests could fill is kept: the longest
+  // written rest (no note sounding), at the recording's average tempo and longer under a fermata.
+  const perf = performanceFromScore(score);
+  const restMax = longestRest(perf) * ((last - first + 1) / FPS) / Math.max(1, perf.duration);
+  const keepEach = Math.max(GAP_KEEP, restMax / 2 + 0.5);
+  const keep = [], gaps = [], minGap = Math.round(Math.max(GAP_MIN(), 2 * keepEach + 1) * FPS), kf = Math.round(keepEach * FPS);
+  for (let f = first; f <= last;) {
+    if (!silent(f)) { keep.push(f++); continue; }
+    let g = f; while (g <= last && silent(g)) g++;
+    if (g - f >= minGap) { for (let x = f; x < f + kf; x++) keep.push(x); for (let x = g - kf; x < g; x++) keep.push(x); gaps.push([f, g]); }
+    else for (let x = f; x < g; x++) keep.push(x);
+    f = g;
+  }
 
   lap('audioFeaturesMs');
-  const perf = performanceFromScore(score);
   // rescale the nominal score timeline to the length of the recording so the warping path is close to diagonal
-  const m = last - first + 1;
+  const m = keep.length;
   const stretch = (m / FPS) / Math.max(1, perf.duration);
   let cur = warpPerformance(perf, t => t * stretch);
-  const Y = { c: A.chroma.subarray(first * 12, (last + 1) * 12), o: A.onset.subarray(first * 12, (last + 1) * 12) };
+  const gather = src => { const out = new Float32Array(m * 12); keep.forEach((f, c) => out.set(src.subarray(f * 12, f * 12 + 12), c * 12)); return out; };
+  const Y = { c: gather(A.chroma), o: gather(A.onset) };
   lap('scoreFeaturesMs');
   onProgress('Aligning (DTW)…');
   await new Promise(r => setTimeout(r, 20));
@@ -191,20 +230,48 @@ export async function alignScoreToAudio(score, audioBuffer, onProgress = () => {
   lap('dtwMs');
 
   const firstJ = rowStarts(path, S.n);
-  const toAudio = tScore => (interp(firstJ, tScore * FPS) + first) / FPS;
+  const toAudio = tScore => interp(keep, interp(firstJ, tScore * FPS)) / FPS;
   const events = cur.measureStarts.map(ms => ({ measure: ms.measure, t: toAudio(ms.t) }));
+  // pitches that start exactly on each bar line (in the current score timeline)
+  const starts = new Map();
+  for (const nt of cur.notes) { if (nt.onset === false) continue; const k = Math.round(nt.t * 1000); (starts.get(k) || starts.set(k, []).get(k)).push(nt.pitch); }
+  // a measure that starts with a note cannot start in a pause: it starts where the sound comes back
+  events.forEach((ev, i) => {
+    if (!starts.get(Math.round(cur.measureStarts[i].t * 1000))) return;
+    const g = gaps.find(([a, b]) => ev.t * FPS >= a - 1 && ev.t * FPS < b);
+    if (g) ev.t = g[1] / FPS;
+  });
   if (REFINE()) {
     onProgress('Refining onsets…');
-    // pitches that start exactly on each bar line (in the current score timeline)
-    const starts = new Map();
-    for (const nt of cur.notes) { if (nt.onset === false) continue; const k = Math.round(nt.t * 1000); (starts.get(k) || starts.set(k, []).get(k)).push(nt.pitch); }
     const r = refineOnsets(samples, events.map((ev, i) => ({ t: ev.t, pitches: starts.get(Math.round(cur.measureStarts[i].t * 1000)) })));
     for (let i = 0; i < events.length; i++) if (!Number.isNaN(r[i])) events[i].t = r[i];
     for (let i = 1; i < events.length; i++) events[i].t = Math.max(events[i].t, events[i - 1].t + 0.01);
     lap('refineMs');
   }
-  events[0].t = Math.min(events[0].t, (first) / FPS + 0.05);
+  // the piece starts where the score's first frame is left (later than `first` if something precedes it)
+  const startF = keep[Math.min(m - 1, firstJ[0])];
+  if (startF <= first + 2) events[0].t = Math.min(events[0].t, first / FPS + 0.05);
+
+  // where the music stops: from the last onset in the score on, while that chord still sounds (not into applause or an encore)
+  let lastRow = 0; for (const nt of cur.notes) lastRow = Math.max(lastRow, Math.floor(nt.t * FPS));
+  lastRow = Math.min(S.n - 1, lastRow);
+  let ec = Math.round(firstJ[lastRow]);
+  const maxHold = ec + 15 * FPS;
+  while (ec + 1 < m && ec < maxHold && keep[ec + 1] === keep[ec] + 1 && !silent(keep[ec + 1])) {
+    let dot = 0; for (let k = 0; k < 12; k++) dot += S.chroma[lastRow * 12 + k] * Y.c[(ec + 1) * 12 + k];
+    if (dot < 0.6) break; ec++;
+  }
+  const musicEnd = Math.max(events[events.length - 1].t + 0.2, (keep[Math.min(m - 1, ec)] + 1) / FPS);
+  events[events.length - 1].end = musicEnd;
+  // a measure that is finished before a pause stops at the pause: the cursor waits at its barline
+  for (const [gs, ge] of gaps) {
+    const a = gs / FPS, b = ge / FPS;
+    const k = events.findIndex((e, i) => e.t < a && (i + 1 === events.length || events[i + 1].t > a));
+    if (k < 0 || k + 1 >= events.length) continue;
+    const pre = a - events[k].t, post = Math.max(0, events[k + 1].t - b);
+    if (pre / (pre + post + 1e-9) >= 0.6) events[k].end = Math.min(a + 0.1, events[k + 1].t);
+  }
   delete T.t0;
-  const timings = { ...T, passes: pass, scoreFrames: S.n, audioFrames: last - first + 1, dtwCells: STATS.cells, fullMatrixCells: S.n * (last - first + 1) };
-  return { events, path, timings, audioStart: first / FPS, audioEnd: (last + 1) / FPS };
+  const timings = { ...T, passes: pass, scoreFrames: S.n, audioFrames: m, dtwCells: STATS.cells, fullMatrixCells: S.n * m, pauses: gaps.length };
+  return { events, path, timings, audioStart: startF / FPS, audioEnd: (last + 1) / FPS, musicEnd, pauses: gaps.map(([a, b]) => [a / FPS, b / FPS]) };
 }

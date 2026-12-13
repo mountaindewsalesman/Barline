@@ -66,6 +66,7 @@
           <li><b>Ctrl+Z / Ctrl+Y</b> undo / redo</li>
           <li>Click a measure in the page to seek; drag markers in the timeline; wheel zooms the timeline.</li>
           <li>Select several markers with Shift-drag on empty timeline (box), Ctrl/⌘-click (toggle), Shift-click (range) or Ctrl/⌘-A; dragging one moves them all, Alt-drag on the first or last stretches them, ←/→ nudges, Delete removes, Esc clears.</li>
+          <li>[ / ] set the In and Out points at the playhead (cut talking, applause or an encore). E ends the measure under the playhead there, so the cursor waits at its barline through a pause (Shift+E removes it); drag the dashed grey line to adjust.</li>
         </ul>
       </details>
     </section>
@@ -128,6 +129,7 @@
     <div class="paneBar">
       <button id="bPlay">▶ Play</button>
       <button id="bZoomIn">＋</button><button id="bZoomOut">－</button><button id="bZoomFit">fit</button>
+      <button id="bIn" title="Set the In point at the playhead ([): audio before it is not aligned and not in the video">[ In</button><button id="bOut" title="Set the Out point at the playhead (]): audio after it (an encore, applause) is not aligned and not in the video">Out ]</button>
       <button id="bAddLayout" title="Change the line layout (lines, columns) from the playhead on: for passages with more or fewer staves">＋ Layout</button>
       <span class="grow"></span>
       <span id="status"></span>

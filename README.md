@@ -33,7 +33,15 @@ audio ─────────────────► chroma + onsets ─
    To fix a run of markers that are off by the same amount, select them together: Shift-drag on empty timeline
    (box select), Ctrl/⌘-click to toggle one, Shift-click for a range, Ctrl/⌘-A for all. Dragging any selected marker
    moves them all; Alt-drag on the first or last one stretches the selection about the other end. ←/→ and Del act on the
-   whole selection, Esc clears it. Selected markers never pass the unselected markers on either side. Repeats are handled by
+   whole selection, Esc clears it. Selected markers never pass the unselected markers on either side.
+   **Pauses and ends.** Auto-align cuts long silences (between movements, before an encore) out of the audio before
+   matching, so no measure is stretched across them. Only silence longer than the score's own longest written rest is cut
+   (3 s at least), so fermata rests in slow passages keep their time. The measure before a pause gets an end time (dashed grey
+   line in the timeline): the cursor stops at its barline and waits until the next measure starts. The last measure also
+   ends where the music does. The score may finish before the recording does, so applause or an encore after the piece
+   (or talking before it) is left unmatched and the video's end is set just after the music. Press E to end the measure
+   under the playhead at that point (Shift+E removes it), and drag the dashed line to adjust it. **[ In** / **Out ]**
+   (keys [ and ]) set where the aligned audio and the exported video start and end. Repeats are handled by
    pointing markers at the measure that is played (auto-align unfolds repeats, voltas and D.C./D.S. from the MusicXML).
 3. **Video**: pick the output format (16:9, 9:16, 1:1, 4:3, 21:9, custom) and a style:
    * **Lines**: systems shown a screen at a time. With *Lines: auto*, each screen holds as many upcoming systems as fit
