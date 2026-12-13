@@ -1,4 +1,5 @@
 import { loadScoreFiles, analyzePage, buildLayout, fitMeasuresToScore } from './layout.js';
+import { scoreFromPdfGlyphs, noteheadBoxes } from './pdfnotes.js';
 import { loadMusicXMLFile, parseMIDI } from './musicxml.js';
 import { decodeAudioFile, waveformPeaks } from './audio.js';
 import { alignScoreToAudio } from './align.js';
@@ -44,6 +45,8 @@ function reindex() {
 
 function changed() {
   project.events.sort((a, b) => a.t - b.t);
+  // notes read from the PDF follow the measures: rebuild them when barlines were added or removed
+  if (score && score.source === 'pdf' && score.measures.length !== project.measures.length) score = pdfScore() || score;
   if (selEvent >= project.events.length) selEvent = -1;
   renderer.invalidate();
   updateStats(); drawPage(); drawTimeline(); drawPreview(); updateInspector();
@@ -54,14 +57,14 @@ function updateStats() {
   let txt = P.pages.length ? `${P.pages.length} page(s) · ${P.systems.length} systems · ${P.measures.length} measures` : 'No score loaded.';
   let warn = false;
   if (score) {
-    txt += `<br>Symbolic score (${score.source}): ${score.measures.length} measures, ${score.playOrder.length} played with repeats`;
+    txt += `<br>${score.source === 'pdf' ? 'Notes read from the PDF' : `Symbolic score (${score.source})`}: ${score.measures.length} measures, ${score.notes.length} notes, ${score.playOrder.length} measures played with repeats`;
     if (P.measures.length && score.measures.length !== P.measures.length) { txt += `<br>⚠ measure counts differ: fix barlines or use “Fit measures to MusicXML”.`; warn = true; }
   }
   if (P.systems.length) txt += `<br>Video shows ${P.settings.mode === 'scroll' ? 'a scrolling strip' : autoLines(P) + ' line(s) at a time'}.`;
   $('layoutStat').innerHTML = txt; $('layoutStat').classList.toggle('warn', warn);
   const nVis = P.events.length ? computeVisits(P).length : 0;
   $('timingStat').innerHTML = `${P.events.length} timing markers · ${nVis} line changes` + (audioBuffer ? `<br>Audio ${fmt(audioBuffer.duration)}` : '<br>No audio loaded');
-  $('bAlign').disabled = !(score && audioBuffer && P.measures.length);
+  $('bAlign').disabled = !((score || P.pages.some(p => p.glyphs && p.glyphs.length)) && audioBuffer && P.measures.length);
 }
 
 // ------------------------------------------------------------------ file loading
@@ -112,12 +115,17 @@ async function detect() {
   for (let i = 0; i < project.pages.length; i++) {
     status(`Analysing page ${i + 1}/${project.pages.length}…`);
     await new Promise(r => setTimeout(r));
-    analyses.push(analyzePage(project.pages[i].canvas, { stavesPerSystem: parseInt($('sStaves').value, 10) }));
+    analyses.push(analyzePage(project.pages[i].canvas, { stavesPerSystem: parseInt($('sStaves').value, 10), heads: noteheadBoxes(project.pages[i].glyphs) }));
   }
   const { systems, measures } = buildLayout(project.pages, analyses);
   project.systems = systems; project.measures = measures;
   project.events = project.events.filter(ev => ev.measure < measures.length);
-  status(`Detected ${systems.length} systems and ${measures.length} measures. Check them on the page and fix if needed.`);
+  let msg = `Detected ${systems.length} systems and ${measures.length} measures. Check them on the page and fix if needed.`;
+  if (!score || score.source === 'pdf') {
+    const ps = pdfScore();
+    if (ps) { score = ps; msg += ` Read ${ps.notes.length} notes from the PDF's music font, enough for auto-align (load a MusicXML or MIDI to use that instead).`; }
+  }
+  status(msg);
   changed();
 }
 $('bDetect').onclick = detect;
@@ -132,11 +140,22 @@ $('bFit').onclick = () => {
 };
 
 // ------------------------------------------------------------------ timing
+// The score used for alignment: a loaded MusicXML/MIDI, or else the notes read from the PDF's music font
+// (rebuilt from the current systems and measures, so barline fixes in the page editor are taken into account).
+function pdfScore() {
+  if (!project.pages.some(p => p.glyphs && p.glyphs.length) || !project.measures.length) return null;
+  return scoreFromPdfGlyphs(project.pages, project.systems, project.measures);
+}
+function alignmentScore() { return score && score.source !== 'pdf' ? score : pdfScore(); }
+
 $('bAlign').onclick = async () => {
   try {
     $('bAlign').disabled = true;
     const t0 = performance.now();
-    const res = await alignScoreToAudio(score, audioBuffer, status);
+    const sc = alignmentScore();
+    if (!sc) throw new Error('no MusicXML/MIDI loaded and no notes could be read from the PDF');
+    if (sc.source === 'pdf') score = sc;
+    const res = await alignScoreToAudio(sc, audioBuffer, status);
     pushUndo();
     project.events = res.events.filter(e => e.measure < project.measures.length);
     project.endTime = Math.min(audioBuffer.duration, res.audioEnd + 1);
@@ -587,7 +606,7 @@ $('bCancel').onclick = () => abortCtl && abortCtl.abort();
 
 // ------------------------------------------------------------------ project save / load
 $('bSave').onclick = async () => {
-  const pages = project.pages.map(p => ({ name: p.name, data: p.canvas.toDataURL('image/png') }));
+  const pages = project.pages.map(p => ({ name: p.name, data: p.canvas.toDataURL('image/png'), glyphs: p.glyphs || [] }));
   const data = { app: 'barline', version: 1, settings: S, systems: project.systems, measures: project.measures, events: project.events, endTime: project.endTime, score, pages };
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: 'application/json' }));
@@ -601,7 +620,7 @@ $('fProject').onchange = async e => {
     project.pages = await Promise.all(data.pages.map(async p => {
       const img = new Image(); img.src = p.data; await img.decode();
       const canvas = document.createElement('canvas'); canvas.width = img.width; canvas.height = img.height;
-      canvas.getContext('2d').drawImage(img, 0, 0); return { name: p.name, canvas };
+      canvas.getContext('2d').drawImage(img, 0, 0); return { name: p.name, canvas, glyphs: p.glyphs || [] };
     }));
     Object.assign(S, data.settings);
     project.systems = data.systems; project.measures = data.measures; project.events = data.events; project.endTime = data.endTime;

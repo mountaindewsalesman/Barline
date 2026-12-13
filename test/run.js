@@ -1,5 +1,6 @@
 // node test/run.js <cmd> args...   (serves repo root + an assets dir on :8765)
 //   align <score> <audio> [truth.json]     layout <page files...>
+//   pdfscore <pdf> [ref.musicxml]          alignpdf <pdf> <audio> [truth.json]
 const { chromium } = require('playwright');
 const http = require('http'), fs = require('fs'), path = require('path');
 const root = path.resolve(__dirname, '..'), assets = process.env.ASSETS || '/tmp';
@@ -52,6 +53,12 @@ function report(r, truth) {
       console.log('timing', JSON.stringify({ decodeMs: r.decodeMs, ...r.timings, heapMB: r.heapMB }));
       if (args[2]) report(r, JSON.parse(fs.readFileSync(path.join(assets, args[2]))));
       if (process.env.DUMP) fs.writeFileSync(process.env.DUMP, JSON.stringify(r.events));
+    } else if (cmd === 'pdfscore') {
+      console.log(JSON.stringify(await p.evaluate(([a, b]) => runPdfScore(a, b), [`/assets/${args[0]}`, args[1] ? `/assets/${args[1]}` : null])));
+    } else if (cmd === 'alignpdf') {
+      const r = await p.evaluate(([s, a]) => runAlignPdf(s, a), [`/assets/${args[0]}`, `/assets/${args[1]}`]);
+      console.log(`aligned ${r.events.length} measure events from the PDF's own notes (${r.nMeasures} measures, ${r.notes} notes) in ${(r.ms / 1000).toFixed(1)}s`);
+      if (args[2]) report(r, JSON.parse(fs.readFileSync(path.join(assets, args[2]))));
     } else if (cmd === 'layout') {
       const r = await p.evaluate(u => runLayout(u), args.map(a => `/assets/${a}`));
       console.log(JSON.stringify(r));

@@ -27,7 +27,11 @@ export async function loadScoreFiles(files, onProgress = () => {}) {
         const ctx = canvas.getContext('2d');
         ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
         await page.render({ canvasContext: ctx, viewport: vp, canvas }).promise;
-        pages.push({ canvas: deskew(canvas), name: `${file.name} p${i}` });
+        const straight = deskew(canvas);
+        // text drawn with fonts: notation programs draw music symbols as characters of a music font,
+        // which lets pdfnotes.js read the notes directly (not for scans, which are images)
+        const glyphs = straight === canvas ? await pageGlyphs(page, vp) : [];
+        pages.push({ canvas: straight, name: `${file.name} p${i}`, glyphs });
       }
     } else {
       onProgress(`Loading ${file.name}`);
@@ -41,6 +45,62 @@ export async function loadScoreFiles(files, onProgress = () => {}) {
     }
   }
   return pages;
+}
+
+// Every character on a PDF page with its position in page pixels: [{ch, x, y, size, font}]
+// (x, y = the glyph origin, i.e. left end of its baseline; size = font size in pixels).
+// getTextContent() merges neighbouring characters into runs and keeps only the first position, which
+// loses the vertical position of each notehead, so walk the drawing operators and track the PDF text
+// state (text matrix, font, spacing) for every glyph instead.
+async function pageGlyphs(page, vp) {
+  try {
+    const ops = await page.getOperatorList();
+    const O = pdfjs.OPS, F = ops.fnArray, A = ops.argsArray;
+    const mul = (m, n) => [m[0] * n[0] + m[1] * n[2], m[0] * n[1] + m[1] * n[3], m[2] * n[0] + m[3] * n[2], m[2] * n[1] + m[3] * n[3], m[4] * n[0] + m[5] * n[2] + n[4], m[4] * n[1] + m[5] * n[3] + n[5]];
+    const names = new Map();
+    const fontInfo = id => {
+      if (!names.has(id)) { let f = null; try { f = page.commonObjs.get(id); } catch { } names.set(id, { name: ((f && f.name) || '').replace(/^[A-Z]{6}\+/, ''), fm: (f && f.fontMatrix) || [0.001, 0, 0, 0.001, 0, 0] }); }
+      return names.get(id);
+    };
+    let ctm = vp.transform.slice(), stack = [];
+    let tm = [1, 0, 0, 1, 0, 0], tlm = tm, font = null, size = 1, cs = 0, ws = 0, hs = 1, lead = 0, rise = 0;
+    const out = [];
+    const td = (x, y) => { tlm = mul([1, 0, 0, 1, x, y], tlm); tm = tlm; };
+    const show = glyphs => {
+      for (const g of glyphs) {
+        if (typeof g === 'number') { tm = mul([1, 0, 0, 1, -g / 1000 * size * hs, 0], tm); continue; }
+        if (!g) continue;
+        const trm = mul(mul([size * hs, 0, 0, size, 0, rise], tm), ctm);
+        const u = g.unicode || '';
+        if (u.trim()) out.push({ ch: u.codePointAt(0), x: trm[4], y: trm[5], size: Math.hypot(trm[2], trm[3]), font: font ? font.name : '' });
+        const adv = (g.width || 0) * (font ? font.fm[0] : 0.001) * size + cs + (g.isSpace ? ws : 0);
+        tm = mul([1, 0, 0, 1, adv * hs, 0], tm);
+      }
+    };
+    for (let i = 0; i < F.length; i++) {
+      const f = F[i], a = A[i];
+      if (f === O.save) stack.push(ctm);
+      else if (f === O.restore) ctm = stack.pop() || ctm;
+      else if (f === O.transform) ctm = mul(a, ctm);
+      else if (f === O.paintFormXObjectBegin) { stack.push(ctm); if (a && a[0]) ctm = mul(a[0], ctm); }
+      else if (f === O.paintFormXObjectEnd) ctm = stack.pop() || ctm;
+      else if (f === O.beginText) { tm = tlm = [1, 0, 0, 1, 0, 0]; }
+      else if (f === O.setFont) { font = fontInfo(a[0]); size = a[1]; }
+      else if (f === O.setTextMatrix) { tm = tlm = a.slice(0, 6).length === 6 ? a.slice(0, 6) : a[0]; }
+      else if (f === O.moveText) td(a[0], a[1]);
+      else if (f === O.setLeadingMoveText) { lead = -a[1]; td(a[0], a[1]); }
+      else if (f === O.setLeading) lead = a[0];
+      else if (f === O.nextLine) td(0, -lead);
+      else if (f === O.setCharSpacing) cs = a[0];
+      else if (f === O.setWordSpacing) ws = a[0];
+      else if (f === O.setHScale) hs = a[0] / 100;
+      else if (f === O.setTextRise) rise = a[0];
+      else if (f === O.showText || f === O.showSpacedText) show(a[0]);
+      else if (f === O.nextLineShowText) { td(0, -lead); show(a[0]); }
+      else if (f === O.nextLineSetSpacingShowText) { ws = a[0]; cs = a[1]; td(0, -lead); show(a[2]); }
+    }
+    return out;
+  } catch (err) { console.warn('could not read text of page', err); return []; }
 }
 
 // Scans are usually a little rotated; over a page width that moves a staff line by several pixels,
@@ -133,11 +193,13 @@ export function analyzePage(canvas, opts = {}) {
   }
   const maxRow = Math.max(...rowLong);
   const rowThr = Math.max(w * 0.15, maxRow * 0.35);
-  const lines = []; // {y (center), y0, y1}
+  const lines = [], bands = []; // {y (center), y0, y1}
   for (let y = 0; y < h; y++) {
     if (rowLong[y] >= rowThr) {
       let y1 = y; while (y1 + 1 < h && rowLong[y1 + 1] >= rowThr) y1++;
-      if (y1 - y < 12) lines.push({ y: (y + y1) / 2, y0: y, y1 });
+      let len = 0; for (let k = y; k <= y1; k++) len = Math.max(len, rowLong[k]);
+      if (y1 - y < 12) lines.push({ y: (y + y1) / 2, y0: y, y1, len });
+      else bands.push({ y0: y, y1, len }); // a long beam or hairpin lying on staff lines
       y = y1;
     }
   }
@@ -149,19 +211,46 @@ export function analyzePage(canvas, opts = {}) {
   for (let k = 1; k < lines.length; k++) { const d = lines[k].y - lines[k - 1].y; if (d > 3 && d < h / 20) gaps.push(Math.round(d)); }
   const hist = new Map(); for (const g of gaps) for (const v of [g - 1, g, g + 1]) hist.set(v, (hist.get(v) || 0) + (v === g ? 2 : 1));
   let sp0 = 0, bestC = 0; for (const [v, c] of hist) if (c > bestC) { bestC = c; sp0 = v; }
+  // refine to a fraction of a pixel: lines are predicted up to four spaces from a staff's first line
+  { const near = gaps.filter(g => Math.abs(g - sp0) <= 1); if (near.length) { const fl = lines.slice(1).map((l, k) => l.y - lines[k].y).filter(d => Math.abs(d - sp0) <= 1.5); if (fl.length) sp0 = fl.reduce((a, b) => a + b, 0) / fl.length; } }
+  // Lines under a long beam merge with it into one thick band; continue the spacing of the nearest
+  // real line above or below into the band so the staff keeps its five lines.
+  if (sp0 > 0 && bands.length) {
+    const lt = Math.max(1, Math.round(median(lines.map(l => l.y1 - l.y0)) / 2)), add = [];
+    for (const bd of bands) {
+      const near = lines.filter(l => l.y < bd.y0 ? bd.y0 - l.y < 5 * sp0 : l.y > bd.y1 && l.y - bd.y1 < 5 * sp0);
+      for (const l of near) for (let k = -5; k <= 5; k++) {
+        const y = l.y + k * sp0;
+        if (y >= bd.y0 - lt && y <= bd.y1 + lt && !add.some(a => Math.abs(a.y - y) < sp0 * 0.3) && !lines.some(m => Math.abs(m.y - y) < sp0 * 0.3))
+          add.push({ y, y0: Math.round(y) - lt, y1: Math.round(y) + lt, len: bd.len });
+      }
+    }
+    lines.push(...add); lines.sort((a, b) => a.y - b.y);
+  }
   const staves = [];
   const used = new Uint8Array(lines.length);
   for (let i = 0; i < lines.length && sp0 > 0; i++) {
     if (used[i]) continue;
     const pick = [i];
     for (let k = 1; k < 5; k++) {
-      const target = lines[pick[k - 1]].y + sp0;
-      let best = -1, bd = Math.max(1.5, sp0 * 0.2);
+      // predict from the first line (a beam lying on a line shifts that line's centre by a few
+      // pixels; predicting from the previous line would carry the error on)
+      const target = lines[pick[0]].y + k * sp0;
+      let best = -1, bd = Math.max(1.5, sp0 * 0.3);
       for (let j = pick[k - 1] + 1; j < lines.length && lines[j].y < target + sp0; j++) {
         const d = Math.abs(lines[j].y - target); if (!used[j] && d <= bd) { bd = d; best = j; }
       }
       if (best < 0) break;
       pick.push(best);
+    }
+    // a beam or slur exactly one space above the staff looks like a sixth line: while the next evenly
+    // spaced line below is longer than the first one picked, slide the window down (staff lines run
+    // the full width of the system, beams do not)
+    while (pick.length === 5) {
+      const target = lines[pick[4]].y + sp0, tol = Math.max(1.5, sp0 * 0.2);
+      let nx = -1; for (let j = pick[4] + 1; j < lines.length && lines[j].y < target + sp0; j++) if (!used[j] && Math.abs(lines[j].y - target) <= tol) { nx = j; break; }
+      if (nx < 0 || lines[nx].len <= lines[pick[0]].len) break;
+      pick.shift(); pick.push(nx);
     }
     if (pick.length === 5) {
       const ys = pick.map(j => lines[j].y);
@@ -171,6 +260,7 @@ export function analyzePage(canvas, opts = {}) {
       for (let j = pick[0]; j <= pick[4]; j++) used[j] = 1;
     }
   }
+  if (opts.debugLines) opts.debugLines.push({ sp0, lines: lines.map(l => [Math.round(l.y), Math.round(l.len)]), staves: staves.map(s => s.lines.map(Math.round)) });
   if (!staves.length) return { staffSpace: 0, systems: [] };
   const space = median(staves.map(s => s.space));
 
@@ -251,10 +341,11 @@ export function analyzePage(canvas, opts = {}) {
         let m = 0; for (const c of cov) m = Math.max(m, c[x]); if (m < minCov) ok = false;
       }
       if (!ok) continue;
-      // barlines do not stick out of the system (stems usually do, at one end)
-      const above = Math.round(y0) - outer, below = Math.round(y1) + outer;
-      if (above >= 0 && B(x, above)) ok = false;
-      if (below < h && B(x, below)) ok = false;
+      // barlines do not stick out of the system (stems usually do, at one end). A stem continues
+      // unbroken past the outer staff line; a slur, pedal mark or text that merely passes over the
+      // barline leaves white between itself and the staff, so test the whole stretch, not one row.
+      const out = (ya, yb) => { if (ya < 0 || yb >= h) return false; let n = 0; for (let y = ya; y <= yb; y++) n += faint(x, y) ? 1 : 0; return n >= 0.85 * (yb - ya + 1); };
+      if (out(Math.round(y0) - outer, Math.round(y0) - 2) || out(Math.round(y1) + 2, Math.round(y1) + outer)) ok = false;
       isBar[x] = ok ? 1 : 0;
     }
     // group adjacent columns, reject thick blobs (beams/noteheads) by checking width
@@ -279,6 +370,7 @@ export function analyzePage(canvas, opts = {}) {
       return false;
     };
     const bridges = runs.map(([xa, xe]) => sts.slice(1).map((_, g) => gapBridged(g, xa, xe)));
+    if (opts.debug) opts.debug.push({ y0, minCov, lean, runs, bridges, isBarCols: [...isBar.keys()].filter(x => isBar[x]).length });
     return { x0, x1, y0, y1, sts, runs, bridges };
   });
   // Barline style is the same across a page: pool the votes of all systems with the same number of
@@ -289,18 +381,55 @@ export function analyzePage(canvas, opts = {}) {
     r.runs.forEach(([xa], k) => { if (xa - r.x0 >= space * 1.5) r.bridges[k].forEach((b, g) => { if (b) v[g]++; }); });
     votes.set(r.sts.length, v);
   }
-  const result = pre.map(({ x0, x1, y0, y1, sts, runs, bridges }) => {
-    const barred = votes.get(sts.length).map(n => n >= 2);
-    const cands = runs.filter((_, k) => barred.every((need, g) => !need || bridges[k][g])).map(([xa, xe]) => (xa + xe) / 2);
+  // each known notehead belongs to the nearest system (ledger-line notes can come closer to the
+  // neighbouring system than to their own staff's 6-space window allows for)
+  const ownHeads = pre.map(() => []);
+  for (const hd of opts.heads || []) {
+    let best = -1, bd = space * 6;
+    pre.forEach((r, k) => { const d = hd.y < r.y0 ? r.y0 - hd.y : hd.y > r.y1 ? hd.y - r.y1 : 0; if (d <= bd && hd.x > r.x0 - space && hd.x < r.x1 + space) { bd = d; best = k; } });
+    if (best >= 0) ownHeads[best].push(hd);
+  }
+  const result = pre.map(({ x0, x1, y0, y1, sts, runs, bridges }, si) => {
+    // with known noteheads, stems are rejected by the notehead test below instead (some programs draw
+    // section double barlines staff by staff, without crossing the gaps)
+    const barred = opts.heads && opts.heads.length ? [] : votes.get(sts.length).map(n => n >= 2);
+    let cands = runs.filter((_, k) => barred.every((need, g) => !need || bridges[k][g])).map(([xa, xe]) => (xa + xe) / 2);
+    // PDFs from notation software tell us where the noteheads are (opts.heads, from the music font):
+    // a stem is attached at a notehead's left or right edge, a barline never touches one.
+    if (opts.heads && opts.heads.length) {
+      const sysHeads = ownHeads[si];
+      // a head outside the staves (on ledger lines) only owns a stem that reaches it
+      const reaches = (c, hd) => {
+        const ya = hd.y < y0 ? Math.round(hd.y) : Math.round(y1), yb = hd.y < y0 ? Math.round(y0) : Math.round(hd.y);
+        if (hd.y >= y0 && hd.y <= y1) return true;
+        for (let x = Math.round(c) - 1; x <= Math.round(c) + 1; x++) {
+          if (x < 0 || x >= w) continue;
+          let n = 0; for (let y = Math.max(0, ya); y <= Math.min(h - 1, yb); y++) n += faint(x, y) ? 1 : 0;
+          if (n >= 0.8 * (yb - ya + 1)) return true;
+        }
+        return false;
+      };
+      cands = cands.filter(c => !sysHeads.some(hd => !hd.rest && (Math.abs(c - hd.x) < space * 0.3 || Math.abs(c - hd.x - hd.w) < space * 0.3) && reaches(c, hd)));
+    }
     // merge double / repeat barlines; drop the system's opening line
+    // (one staff's extent can run into a bracket drawn close to it, so locate the opening line from
+    // the median staff start)
+    const xStart = Math.max(x0, median(sts.map(s => s.x0)));
     const merged = [];
     for (const c of cands) {
-      if (c - x0 < space * 1.5) continue;
+      if (c - xStart < space * 1.5) continue;
       if (merged.length && c - merged[merged.length - 1] < space * 1.6) merged[merged.length - 1] = c;
       else merged.push(c);
     }
     // the closing barline is the system end
     if (merged.length && x1 - merged[merged.length - 1] < space * 1.6) merged.pop();
+    // a start-repeat sign right after the clef and key signature is not the end of a bar: with known
+    // noteheads, drop a first "barline" that has no note before it
+    const noteIn = (a, b) => ownHeads[si].some(hd => hd.x > a && hd.x < b);
+    if (merged.length && opts.heads && opts.heads.length && !noteIn(x0, merged[0])) merged.shift();
+    // likewise a barline followed only by a courtesy key or time signature at the end of the system
+    // (kept short, in case the music font's rests are not known)
+    if (merged.length && opts.heads && opts.heads.length && x1 - merged[merged.length - 1] < space * 8 && !noteIn(merged[merged.length - 1], x1)) merged.pop();
     return {
       x0, x1, y0, y1,
       staves: sts.map(s => ({ top: s.top, bottom: s.bottom })),

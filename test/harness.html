@@ -3,6 +3,7 @@
 import { loadMusicXMLFile, parseMIDI } from '../js/musicxml.js';
 import { alignScoreToAudio } from '../js/align.js';
 import { loadScoreFiles, analyzePage, buildLayout } from '../js/layout.js';
+import { scoreFromPdfGlyphs, noteheadBoxes } from '../js/pdfnotes.js';
 async function fileFrom(url) { const r = await fetch(url); if (!r.ok) throw new Error(url + ' ' + r.status); return new File([await r.blob()], url.split('/').pop()); }
 window.__sfdbg = { fileFrom, loadScoreFiles, analyzePage };
 window.runAlign = async (scoreUrl, audioUrl) => {
@@ -21,6 +22,48 @@ window.runAlign = async (scoreUrl, audioUrl) => {
   const t0 = performance.now();
   const res = await alignScoreToAudio(score, audio, () => {});
   return { timings: res.timings, heapMB: performance.memory ? Math.round(performance.memory.usedJSHeapSize / 1e6) : null, decodeMs, notes: score.notes.length, path: res.path.filter((_, i) => i % 20 === 0), audioStart: res.audioStart, events: res.events, ms: performance.now() - t0, nMeasures: score.measures.length, playOrder: score.playOrder, numbers: score.measures.map(m => m.number) };
+};
+// PDF -> layout -> notes read from the PDF's music font. With refUrl (MusicXML of the same piece),
+// also compares pitches measure by measure (only meaningful when the measure counts agree).
+window.runPdfScore = async (pdfUrl, refUrl) => {
+  const pages = await loadScoreFiles([await fileFrom(pdfUrl)]);
+  const L = buildLayout(pages, pages.map(p => analyzePage(p.canvas, { heads: noteheadBoxes(p.glyphs) })));
+  const t0 = performance.now();
+  const score = scoreFromPdfGlyphs(pages, L.systems, L.measures);
+  const ms = performance.now() - t0;
+  const out = { ms, glyphs: pages.reduce((a, p) => a + p.glyphs.length, 0), measures: L.measures.length, stats: score && score.stats, playLen: score && score.playOrder.length };
+  if (refUrl && score) {
+    const ref = await loadMusicXMLFile(await fileFrom(refUrl));
+    out.refMeasures = ref.measures.length; out.refPlayLen = ref.playOrder.length; out.refNotes = ref.notes.length;
+    out.repeatsRef = ref.measures.filter(m => m.repeatStart || m.repeatEnd).map(m => m.index);
+    out.repeatsPdf = score.measures.filter(m => m.repeatStart || m.repeatEnd).map(m => m.index);
+    if (ref.measures.length === score.measures.length) {
+      // pitch multisets per measure (ignoring tied continuations in the reference)
+      let tp = 0, nPdf = 0, nRef = 0, pcTp = 0;
+      const per = (sc, i) => sc.notes.filter(n => !n.tied && n.onsetQ >= sc.measures[i].startQ - 1e-6 && n.onsetQ < sc.measures[i].startQ + sc.measures[i].durQ - 1e-6).map(n => n.pitch);
+      for (let i = 0; i < ref.measures.length; i++) {
+        const a = per(score, i), b = per(ref, i); nPdf += a.length; nRef += b.length;
+        const cnt = new Map(); b.forEach(p => cnt.set(p, (cnt.get(p) || 0) + 1));
+        for (const p of a) if (cnt.get(p) > 0) { tp++; cnt.set(p, cnt.get(p) - 1); }
+        const pc = new Map(); b.forEach(p => pc.set(p % 12, (pc.get(p % 12) || 0) + 1));
+        for (const p of a) if (pc.get(p % 12) > 0) { pcTp++; pc.set(p % 12, pc.get(p % 12) - 1); }
+      }
+      Object.assign(out, { nPdf, nRef, precision: tp / nPdf, recall: tp / nRef, pcPrecision: pcTp / nPdf });
+    }
+  }
+  window.__pdfScore = score;
+  return out;
+};
+window.runAlignPdf = async (pdfUrl, audioUrl) => {
+  const pages = await loadScoreFiles([await fileFrom(pdfUrl)]);
+  const L = buildLayout(pages, pages.map(p => analyzePage(p.canvas, { heads: noteheadBoxes(p.glyphs) })));
+  const score = scoreFromPdfGlyphs(pages, L.systems, L.measures);
+  if (!score) throw new Error('no music font in ' + pdfUrl);
+  const ab = await (await fetch(audioUrl)).arrayBuffer();
+  const ctx = new AudioContext(); const audio = await ctx.decodeAudioData(ab);
+  const t0 = performance.now();
+  const res = await alignScoreToAudio(score, audio, () => {});
+  return { timings: res.timings, events: res.events, ms: performance.now() - t0, notes: score.notes.length, nMeasures: score.measures.length, playOrder: score.playOrder, numbers: score.measures.map(m => m.number) };
 };
 window.runLayout = async (urls) => {
   if (window.__bl !== undefined) globalThis.SF_BAR_LEAN = window.__bl;

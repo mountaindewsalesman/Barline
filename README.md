@@ -50,6 +50,13 @@ looks exactly as printed, and the MusicXML is used only for timing.
 
 The aligner needs the notes. In order of preference:
 
+* **Nothing extra, for PDFs exported from notation software.** A MuseScore PDF (or any PDF in a SMuFL music font such as
+  Bravura or Leland) carries its notes as music-font characters. Barline reads them straight from the PDF: noteheads,
+  clefs, key signatures, accidentals, rests, repeats and voltas give pitches and rhythms per measure. On seven MuseScore piano
+  scores (Bach to Liszt) it found 93–99% of pitches correctly, and alignment from the PDF alone is within 0.25 s for
+  87–100% of measures on six of them (42% on the Liszt). Sibelius PDFs use the older Opus font; that
+  mapping is included but not yet tested on a real Sibelius export. Scans and PDFs whose fonts can't be read need one of
+  the options below.
 * **Existing MusicXML/MIDI** of the same edition (MuseScore, IMSLP, OpenScore, publisher files). If it comes from a
   different edition, the system breaks won't match. Auto-align still works if the measure counts match, so fix barlines by hand.
 * **Optical music recognition with [Audiveris](https://github.com/Audiveris/audiveris)** (free, best open-source OMR;
@@ -75,6 +82,7 @@ It is optional and only needed when no MusicXML/MIDI exists. A desktop/Python ve
 | file | what |
 |---|---|
 | `js/layout.js` | PDF/image loading (pdf.js), staff-line → staff → system → barline detection, fitting measures to MusicXML |
+| `js/pdfnotes.js` | reads notes from the music-font glyphs of notation-software PDFs |
 | `js/musicxml.js` | MusicXML / .mxl / MIDI parsing, repeat + volta + D.C./D.S. unfolding, tempo map |
 | `js/audio.js` | decoding, waveform, chroma and decaying onset features (audio and score side) |
 | `js/align.js` | multiscale DTW with a tempo-steadiness penalty, measure-time extraction |
