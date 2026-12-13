@@ -58,6 +58,14 @@ export async function unzip(buffer) {
   };
 }
 
+// MusicXML may be UTF-8 or UTF-16 (e.g. Sibelius/Dolet exports); honour the byte-order mark.
+function decodeText(u8) {
+  if (u8[0] === 0xff && u8[1] === 0xfe) return new TextDecoder('utf-16le').decode(u8);
+  if (u8[0] === 0xfe && u8[1] === 0xff) return new TextDecoder('utf-16be').decode(u8);
+  if (u8[0] === 0x3c && u8[1] === 0x00) return new TextDecoder('utf-16le').decode(u8);
+  return new TextDecoder().decode(u8);
+}
+
 export async function loadMusicXMLFile(file) {
   const buf = await file.arrayBuffer();
   const u8 = new Uint8Array(buf);
@@ -71,9 +79,9 @@ export async function loadMusicXMLFile(file) {
       if (m) root = m[1];
     }
     if (!root) root = zip.names.find(n => !n.startsWith('META-INF') && /\.(xml|musicxml)$/i.test(n));
-    text = new TextDecoder().decode(await zip.read(root));
+    text = decodeText(await zip.read(root));
   } else {
-    text = new TextDecoder().decode(u8);
+    text = decodeText(u8);
   }
   return parseMusicXML(text);
 }
@@ -100,6 +108,7 @@ export function parseMusicXML(text) {
 
   const notes = [];
   const tempoEvents = [];
+  const fermatas = new Map(); // onsetQ -> durQ (longest), from notes and rests in any part
 
   // first pass: durations per measure (max over parts)
   const perPartMeasures = parts.map(p => kids(p, 'measure'));
@@ -174,6 +183,8 @@ export function parseMusicXML(text) {
           if (kid(el, 'grace')) continue;
           const dur = num(el, 'duration') / divisions;
           if (kid(el, 'chord')) pos -= lastDur;
+          const nots = kid(el, 'notations');
+          if (nots && kid(nots, 'fermata')) { const q0 = M.startQ + pos; fermatas.set(q0, Math.max(fermatas.get(q0) || 0, dur)); }
           const p = kid(el, 'pitch');
           if (p && !kid(el, 'rest')) {
             const midi = 12 * (num(p, 'octave', 4) + 1) + STEP[kid(p, 'step').textContent.trim()] + num(p, 'alter', 0) + transpose;
@@ -204,7 +215,8 @@ export function parseMusicXML(text) {
   notes.sort((a, b) => a.onsetQ - b.onsetQ || a.pitch - b.pitch);
   tempoEvents.sort((a, b) => a.q - b.q);
   const tempo = tempoEvents.length ? tempoEvents[0].bpm : 100;
-  return finish({ measures, notes, tempo, tempoMap: tempoEvents.length ? tempoEvents : [{ q: 0, bpm: tempo }], totalQ, source: 'musicxml' });
+  return finish({ measures, notes, tempo, tempoMap: tempoEvents.length ? tempoEvents : [{ q: 0, bpm: tempo }], totalQ, source: 'musicxml',
+    fermatas: [...fermatas].map(([onsetQ, durQ]) => ({ onsetQ, durQ })).sort((a, b) => a.onsetQ - b.onsetQ) });
 }
 
 function finish(score) {
@@ -276,19 +288,22 @@ export function performanceFromScore(score) {
     while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (score.measures[mid].startQ <= nt.onsetQ + 1e-9) lo = mid; else hi = mid - 1; }
     byMeasure[lo].push(nt);
   }
-  const notes = [], measureStarts = [];
+  const notes = [], measureStarts = [], fermatas = [];
   let t = 0;
   for (const mi of score.playOrder) {
     const m = score.measures[mi];
     const s0 = q2s(m.startQ), s1 = q2s(m.startQ + m.durQ);
     measureStarts.push({ measure: mi, t });
+    for (const f of score.fermatas || []) {
+      if (f.onsetQ >= m.startQ - 1e-9 && f.onsetQ < m.startQ + m.durQ - 1e-9) fermatas.push({ t: t + q2s(f.onsetQ) - s0, end: t + q2s(f.onsetQ + f.durQ) - s0 });
+    }
     for (const nt of byMeasure[mi]) {
       const a = q2s(nt.onsetQ), b = q2s(nt.onsetQ + nt.durQ);
       notes.push({ t: t + a - s0, dur: b - a, pitch: nt.pitch, onset: !nt.tied });
     }
     t += s1 - s0;
   }
-  return { notes, measureStarts, duration: t };
+  return { notes, measureStarts, fermatas, duration: t };
 }
 
 // ---------------------------------------------------------------- MIDI

@@ -90,14 +90,35 @@ python test/engrave.py real/X.musicxml eng/X && node test/svg2pdf.js real/X.pdf 
 node test/demo.js real/X.pdf real/X.flac real/X.musicxml demo/X '{"mode":"scroll"}' 60    # full UI run → MP4
 ```
 
-Results on real concert recordings (MAESTRO audio, ASAP downbeat annotations), measure-start error:
+Results on **real recordings** (measure-start error against human-verified annotations; default settings, no manual fixes):
 
-| piece | measures | median | 90th pct | within 0.5 s |
-|---|---|---|---|---|
-| Bach, Fugue BWV 846 | 26 | 28 ms | 80 ms | 100 % |
-| Chopin, Ballade no. 1 | 264 | 55 ms | 241 ms | 93 % |
-| Haydn, Sonata Hob. XVI:39/iii (with repeats) | 242 | 22 ms | 57 ms | 100 % |
-| Mozart, Sonata K. 332/i | 229 | 23 ms | 57 ms | 100 % |
-| Schubert, Impromptu D. 899/3 | 86 | 66 ms | 160 ms | 100 % |
-| Liszt, Mephisto Waltz no. 1 | 903 | 79 ms | 592 ms | 88 % |
-| Debussy, Pour le piano/i | 162 | 36 ms | 102 ms | 98 % |
+**Orchestra**: [Beethoven Symphony Excerpt Dataset](https://zenodo.org/records/20344500): 20 excerpts from all nine
+symphonies, 4 historical recordings each (Furtwängler, Karajan, Toscanini, Bernstein, Monteux, Blomstedt, …;
+original tuning), aligned from the *written-pitch* MusicXML (transposing instruments), 15–23 staves:
+
+| recordings | measures | median error | within 0.25 s | within 0.5 s | within 1 s |
+|---|---|---|---|---|---|
+| 80 | 1008 | 65 ms | 94.8 % | 98.6 % | 99.7 % |
+
+Layout detection on the dataset's 20 engraved orchestral PDFs finds every system in all 20, with exact barline counts in 18 (the other 2 are off by one, fixed by *Fit measures to MusicXML*).
+
+**Piano**: MAESTRO concert audio with [ASAP](https://github.com/fosfrancesco/asap-dataset) downbeat annotations:
+
+| piece | measures | mean error | within 0.5 s |
+|---|---|---|---|
+| Bach, Fugue BWV 846 | 26 | 40 ms | 100 % |
+| Haydn, Sonata Hob. XVI:39/iii (with repeats) | 242 | 30 ms | 100 % |
+| Mozart, Sonata K. 332/i | 229 | 30 ms | 100 % |
+| Schubert, Impromptu D. 899/3 | 86 | 100 ms | 98 % |
+| Debussy, Pour le piano/i | 162 | 70 ms | 97 % |
+| Chopin, Ballade no. 1 | 264 | 160 ms | 94 % |
+| Liszt, Mephisto Waltz no. 1 | 903 | 220 ms | 90 % |
+
+Hardest material: virtuoso piano writing with heavy pedal (Liszt, the Chopin coda), where some bars are off by
+1–4 s and need a drag in the timeline. What made the biggest differences while tuning on these recordings:
+an onset feature next to chroma, a penalty on tempo jumps (repetitive passages), and letting the score hold
+freely for a short time at notated fermatas (Beethoven 5).
+
+To rerun the orchestral benchmark: download `BSED.zip` from the Zenodo record, run
+`python test/bsed_truth.py <dir with the note-alignment CSVs>`, put `X.musicxml`, `X.wav` and `X.truth.json` side by side,
+and run `RESULT=out.jsonl ASSETS=dir test/bench.sh X ...; python test/summarize.py out.jsonl`.

@@ -61,13 +61,16 @@ function binarize(canvas) {
   thr = Math.min(Math.max(thr, 90), 210);
   const bin = new Uint8Array(w * h);
   for (let i = 0; i < bin.length; i++) bin[i] = lum[i] < thr ? 1 : 0;
-  return { bin, w, h };
+  return { bin, lum, w, h };
 }
 
 // Detects staves and systems on one page. Returns { staffSpace, systems:[{x0,y0,x1,y1,staves:[{top,bottom,x0,x1}],barlines:[x]}] }
 export function analyzePage(canvas, opts = {}) {
-  const { bin, w, h } = binarize(canvas);
+  const { bin, lum, w, h } = binarize(canvas);
   const B = (x, y) => bin[y * w + x];
+  // hairlines (e.g. the thin system line joining orchestral staff groups) are anti-aliased to grey:
+  // for connectivity use a looser darkness test over two adjacent columns
+  const faint = (x, y) => lum[y * w + x] < 215 || (x + 1 < w && lum[y * w + x + 1] < 215);
 
   // 1. Staff-line rows: rows containing long horizontal black runs.
   const rowLong = new Float32Array(h);
@@ -150,11 +153,11 @@ export function analyzePage(canvas, opts = {}) {
 
   // 4. Group staves into systems: staves joined by a vertical line near their left edge.
   const connected = (s1, s2) => {
-    const xa = Math.min(s1.x0, s2.x0) - Math.round(space * 3), xb = Math.max(s1.x0, s2.x0) + Math.round(space * 0.6);
+    const xa = Math.min(s1.x0, s2.x0) - Math.round(space * 3), xb = Math.max(s1.x0, s2.x0) + Math.round(space * 1.5);
     const y0 = Math.round(s1.bottom) + 1, y1 = Math.round(s2.top) - 1;
     if (y1 <= y0) return true;
     for (let x = Math.max(0, xa); x <= Math.min(w - 1, xb); x++) {
-      let c = 0; for (let y = y0; y <= y1; y++) c += B(x, y);
+      let c = 0; for (let y = y0; y <= y1; y++) c += faint(x, y) ? 1 : 0;
       if (c >= (y1 - y0 + 1) * 0.9) return true;
     }
     return false;

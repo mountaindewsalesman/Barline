@@ -64,7 +64,7 @@ export function cropRect(project, si) {
   const prev = same.filter(o => o.y1 <= s.y0).sort((a, b) => b.y1 - a.y1)[0];
   const next = same.filter(o => o.y0 >= s.y1).sort((a, b) => a.y0 - b.y0)[0];
   const sp = s.space || 10;
-  const def = Math.max(sp * 4, (s.y1 - s.y0) * 0.3);
+  const def = Math.max(sp * 4, Math.min((s.y1 - s.y0) * 0.3, sp * 7));
   const top = prev ? (s.y0 - prev.y1) / 2 : def;
   const bot = next ? (next.y0 - s.y1) / 2 : def;
   const page = project.pages[s.page].canvas;

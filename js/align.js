@@ -5,6 +5,8 @@ import { performanceFromScore } from './musicxml.js';
 
 const ONSET_WEIGHT = () => globalThis.SF_ONSET_WEIGHT ?? 0.5;
 const STEP_PEN = () => globalThis.SF_STEP_PEN ?? 0.3;
+const FERMATA_HOLD = () => globalThis.SF_FERMATA_HOLD ?? 0; // fraction of the step penalty kept while a fermata is held
+const FERMATA_MAX = () => globalThis.SF_FERMATA_MAX ?? 1;   // seconds of free holding per fermata step run
 
 // cost between score frame i and audio frame j: cosine distance of chroma + Euclidean distance of onset features
 function makeCost(X, Y) {
@@ -40,23 +42,28 @@ function downsample(feat, n, factor) {
 
 // Banded DTW. X: n x 12, Y: m x 12. band(i) -> [lo, hi] column range for row i (inclusive).
 // Step weights (diag 2, horiz 1, vert 1) so that paths of every slope cost the same.
-// pen: extra cost of a non-diagonal step; favours steady tempo through repetitive passages
-function dtw(cost, n, m, band, pen = 0) {
+// penalty: extra cost of a non-diagonal step; favours steady tempo through repetitive passages.
+// holdPenalty (per score row, optional) replaces it for steps where only the audio advances
+// (the score holds still): lowered at fermatas, but only for the first `maxFreeHold` columns of a
+// hold, so a held chord cannot swallow a long stretch of similar-sounding music.
+function dtw(cost, n, m, band, penalty = 0, holdPenalty = null, maxFreeHold = Infinity) {
   const lo = new Int32Array(n), hi = new Int32Array(n), off = new Int32Array(n + 1);
   for (let i = 0; i < n; i++) { const [a, b] = band(i); lo[i] = Math.max(0, a); hi[i] = Math.min(m - 1, b); off[i + 1] = off[i] + (hi[i] - lo[i] + 1); }
   const D = new Float32Array(off[n]).fill(Infinity);
   const P = new Uint8Array(off[n]); // 0 diag, 1 up (i-1), 2 left (j-1)
+  const run = new Uint16Array(off[n]); // consecutive hold steps ending at each cell
   const at = (i, j) => (j < lo[i] || j > hi[i]) ? -1 : off[i] + j - lo[i];
   for (let i = 0; i < n; i++) {
     for (let j = lo[i]; j <= hi[i]; j++) {
-      const c = cost(i, j);
+      const c = cost(i, j), pen = penalty, hold = holdPenalty ? holdPenalty[i] : penalty;
       const idx = off[i] + j - lo[i];
       if (i === 0 && j === 0) { D[idx] = c; continue; }
       let best = Infinity, dir = 0;
       if (i > 0 && j > 0) { const p = at(i - 1, j - 1); if (p >= 0 && D[p] + 2 * c < best) { best = D[p] + 2 * c; dir = 0; } }
-      if (i > 0) { const p = at(i - 1, j); if (p >= 0 && D[p] + c + pen < best) { best = D[p] + c + pen; dir = 1; } }
-      if (j > 0) { const p = idx - 1; if (j - 1 >= lo[i] && D[p] + c + pen < best) { best = D[p] + c + pen; dir = 2; } }
-      D[idx] = best; P[idx] = dir;
+      let up = -1;
+      if (i > 0) { const p = at(i - 1, j); if (p >= 0 && D[p] + c + pen < best) { best = D[p] + c + pen; dir = 1; up = p; } }
+      if (j > 0) { const p = idx - 1; if (j - 1 >= lo[i]) { const h = run[p] < maxFreeHold ? hold : pen; if (D[p] + c + h < best) { best = D[p] + c + h; dir = 2; } } }
+      D[idx] = best; P[idx] = dir; run[idx] = dir === 2 ? Math.min(65535, run[idx - 1] + 1) : dir === 1 ? run[up] : 0; // only a diagonal step ends a hold
     }
   }
   // backtrack from (n-1, m-1)
@@ -73,10 +80,12 @@ function dtw(cost, n, m, band, pen = 0) {
 }
 
 // X, Y: { c: chroma (n*12), o: onset features (n*12) or null }
-function alignFeatures(X, n, Y, m) {
+function alignFeatures(X, n, Y, m, hold) {
+  const pen = STEP_PEN();
   const F = 4;
   const xs = downsample(X.c, n, F), ys = downsample(Y.c, m, F);
-  const coarse = dtw(makeCost({ c: xs.f, o: null }, { c: ys.f, o: null }), xs.n, ys.n, () => [0, ys.n - 1], STEP_PEN() * F);
+  const coarseHold = new Float32Array(xs.n).map((_, i) => { let p = Infinity; for (let k = i * F; k < Math.min(n, i * F + F); k++) p = Math.min(p, hold[k]); return p * F; });
+  const coarse = dtw(makeCost({ c: xs.f, o: null }, { c: ys.f, o: null }), xs.n, ys.n, () => [0, ys.n - 1], pen * F, coarseHold, Math.round(FERMATA_MAX() * FPS / F));
   // band for the fine pass: coarse path cells widened by a radius
   const R = 3;
   const cLo = new Int32Array(xs.n).fill(1e9), cHi = new Int32Array(xs.n).fill(-1);
@@ -86,7 +95,7 @@ function alignFeatures(X, n, Y, m) {
     let a = 1e9, b = -1;
     for (let k = Math.max(0, ci - R); k <= Math.min(xs.n - 1, ci + R); k++) { a = Math.min(a, cLo[k]); b = Math.max(b, cHi[k]); }
     return [(a - R) * F, (b + R + 1) * F - 1];
-  }, STEP_PEN());
+  }, pen, hold, Math.round(FERMATA_MAX() * FPS));
 }
 
 // Runs the full alignment. Returns playback events [{measure, t}] in audio seconds
@@ -108,12 +117,20 @@ export async function alignScoreToAudio(score, audioBuffer, onProgress = () => {
   const stretch = ((last - first + 1) / FPS) / Math.max(1, perf.duration);
   for (const nt of perf.notes) { nt.t *= stretch; nt.dur *= stretch; }
   for (const ms of perf.measureStarts) ms.t *= stretch;
+  for (const f of perf.fermatas) { f.t *= stretch; f.end *= stretch; }
   perf.duration *= stretch;
   const S = notesChroma(perf.notes, perf.duration);
   onProgress('Aligning (DTW)…');
   await new Promise(r => setTimeout(r, 20));
   const Y = { c: A.chroma.subarray(first * 12, (last + 1) * 12), o: A.onset.subarray(first * 12, (last + 1) * 12) };
-  const path = alignFeatures({ c: S.chroma, o: S.onset }, S.n, Y, last - first + 1);
+  const hold = new Float32Array(S.n).fill(STEP_PEN());
+  // a fermata on the final bar says nothing about timing (the recording just ends), so skip it
+  const lastStart = perf.measureStarts[perf.measureStarts.length - 1].t;
+  for (const f of perf.fermatas) {
+    if (globalThis.SF_SKIP_FINAL && f.t >= lastStart - 1e-6) continue;
+    for (let i = Math.max(0, Math.floor(f.t * FPS)); i < Math.min(S.n, Math.ceil(f.end * FPS) + Math.round(0.5 * FPS)); i++) hold[i] = STEP_PEN() * FERMATA_HOLD();
+  }
+  const path = alignFeatures({ c: S.chroma, o: S.onset }, S.n, Y, last - first + 1, hold);
 
   // for each score frame: first audio frame reached on the path (an onset is where a row begins)
   const firstJ = new Float32Array(S.n).fill(-1);

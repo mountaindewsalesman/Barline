@@ -9,14 +9,16 @@ const srv = http.createServer((q, r) => {
   const f = u.startsWith('/assets/') ? path.join(assets, u.slice(8)) : path.join(root, u);
   fs.readFile(f, (e, d) => { if (e) { r.writeHead(404); r.end(); return; } r.writeHead(200, { 'Content-Type': types[path.extname(f)] || 'application/octet-stream' }); r.end(d); });
 }).listen(8765);
-// truth: [{measure, t}] or [{number, occurrence, t}] where number = 0-based measure index (ASAP downbeats_score_map)
+// truth: [{label, t}] (printed measure number, first occurrence) or [{measure, t}] or [{number, occurrence, t}] where number = 0-based measure index (ASAP downbeats_score_map)
 function report(r, truth) {
   const occ = {}, ours = new Map();
   r.events.forEach(e => { const n = String(e.measure); occ[n] = (occ[n] || 0) + 1; ours.set(n + '#' + occ[n], e.t); });
+  const byLabel = new Map(); r.events.forEach(e => { const l = r.numbers[e.measure]; if (!byLabel.has(l)) byLabel.set(l, e.t); });
   const errs = []; let missing = 0;
   truth.forEach((g, i) => {
     let t;
-    if (g.number !== undefined) t = ours.get(g.number + '#' + g.occurrence);
+    if (g.label !== undefined) t = byLabel.get(g.label);
+    else if (g.number !== undefined) t = ours.get(g.number + '#' + g.occurrence);
     else t = r.events[i] && r.events[i].measure === g.measure ? r.events[i].t : undefined;
     if (t === undefined) missing++; else errs.push(Math.abs(t - g.t));
   });
@@ -32,6 +34,9 @@ function report(r, truth) {
   p.on('console', m => { if (m.type() === 'error') console.error('[page]', m.text()); });
   if (process.env.OW) await p.addInitScript(`window.__ow = ${process.env.OW}`);
   if (process.env.SP) await p.addInitScript(`window.__sp = ${process.env.SP}`);
+  if (process.env.FH) await p.addInitScript(`window.__fh = ${process.env.FH}`);
+  if (process.env.SF) await p.addInitScript(`window.__sf = ${process.env.SF}`);
+  if (process.env.FM) await p.addInitScript(`window.__fm = ${process.env.FM}`);
   await p.goto('http://localhost:8765/test/harness.html'); await p.waitForFunction('window.ready');
   const [cmd, ...args] = process.argv.slice(2);
   try {
