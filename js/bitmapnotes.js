@@ -10,6 +10,7 @@
 
 import { binarize } from './layout.js';
 import { scoreFromSymbols } from './pdfnotes.js';
+import { clefAt, crop } from './clefnet.js';
 
 const DEBUG = () => globalThis.SF_BMP_DEBUG;
 
@@ -98,7 +99,7 @@ export function withStaffFixes(items, systems) {
 // what was read from the image for each staff: Map `${si}:${k}` -> { clef, key }
 export function headerOf(items) {
   const m = new Map();
-  for (const it of items) if (it.hdr) { const k = it.si + ':' + it.staff, o = m.get(k) || {}; o[it.kind] = it.a; m.set(k, o); }
+  for (const it of items) if (it.hdr) { const k = it.si + ':' + it.staff, o = m.get(k) || {}; o[it.kind] = it.c4 ? 'C4' : it.a; m.set(k, o); }
   return m;
 }
 
@@ -148,8 +149,8 @@ function systemPrepare(img, sys, X0, Y0, X1, Y1) {
   const out = [];
   // 2. clef and key signature at the start of every staff; heads are looked for after them
   const starts = sys.staves.map((st, k) => {
-    const h = staffHeader(M, W, H, st, sys, X0, Y0, at);
-    out.push({ kind: 'clef', staff: k, a: h.clef, b: 0, x: X0 + h.clefX, y: (st.top + st.bottom) / 2, hdr: true });
+    const h = staffHeader(M, W, H, st, sys, X0, Y0, at, M0);
+    out.push({ kind: 'clef', staff: k, a: h.clef, b: 0, x: X0 + h.clefX, y: h.clefY, hdr: true, p: h.net, c4: h.clef === 'C' && Math.abs(h.clefY - st.top - (st.bottom - st.top) / 4) < (st.bottom - st.top) / 8 });
     out.push({ kind: 'key', staff: k, a: h.key, x: X0 + h.clefX + 1, y: (st.top + st.bottom) / 2, hdr: true });
     return h.end;
   });
@@ -236,7 +237,7 @@ function systemSymbols(ctx, size) {
     if (!stem && (ow < sp * 1.4 || Math.min(left, right) < sp * 0.15)) { rej(c, 'Hstem'); continue; }
     out.push(headItem(sys, k, cx + X0, cy + Y0, stem ? 'half' : 'whole', ow));
   }
-  clefsAndAccidentals(M, W, H, sys, X0, Y0, starts, out);
+  clefsAndAccidentals(M, W, H, sys, X0, Y0, starts, out, M0);
   repeatSigns(M, W, H, sys, X0, Y0, out);
   if (DEBUG()) DEBUG()({ sys, X0, Y0, W, H, M, lt, starts, items: out });
   return out;
@@ -328,7 +329,7 @@ function holes(M, W, H, sp) {
 
 // Columns of ink at the start of a staff, split into symbols: clef, then sharps or flats.
 // Returns { clef: 'G'|'F'|'C', clefX, key (fifths, + sharps / - flats), end (page x after which notes may stand) }
-function staffHeader(M, W, H, st, sys, X0, Y0, at) {
+function staffHeader(M, W, H, st, sys, X0, Y0, at, M0) {
   const s = (st.bottom - st.top) / 4, top = Math.round(st.top - Y0), bot = Math.round(st.bottom - Y0);
   const ya = Math.max(0, Math.round(top - s * 3)), yb = Math.min(H - 1, Math.round(bot + s * 3));
   // symbols are told apart by the ink inside the staff (text above or below it, like bar numbers, does not count)
@@ -356,14 +357,30 @@ function staffHeader(M, W, H, st, sys, X0, Y0, at) {
   let i = 0;
   for (let j = 0; j < segs.length && segs[j].x0 - xa < s * 3; j++) { const e = ext(segs[j]); if (e.w < s * 0.5 && e.a <= top + 1 && e.b >= bot - 1) i = j + 1; }
   while (i < segs.length && ext(segs[i]).w < s * 0.4) i++; // further thin lines
-  let clef = 'G', clefX = sys.x0 - X0, end = sys.x0;
+  // the clef: the first symbol the net calls a clef with confidence, passing over symbols it is sure are none
+  // (a brace or bracket, a bar number, a stray mark); where it is unsure, the shape rules below decide
+  let clef = 'G', clefX = sys.x0 - X0, clefY = (st.top + st.bottom) / 2, end = sys.x0, netP = null;
+  if (M0 && !globalThis.SF_NO_CLEFNET) {
+    for (let j = i; j < segs.length && segs[j].x0 - (segs[i] || segs[j]).x0 < s * 6; j++) {
+      const g = segs[j], wd = g.x1 - g.x0 + 1;
+      // a wide run of ink can be a clef touching the next symbol: look at its left part too
+      const xs = wd > s * 3.2 ? [(g.x0 + g.x1) / 2, g.x0 + s * 1.3] : [(g.x0 + g.x1) / 2];
+      let best = null;
+      for (const x of xs) { const r = clefAt(M0, W, H, x, st.top - Y0, st.bottom - Y0); if (!best || (r.kind && (!best.kind || r.p > best.p))) best = r; }
+      if (best.kind && best.p >= 0.6) { i = j; netP = best; break; }
+      if (best.kind || best.p < 0.7) { i = j; break; } // unsure: the rules look at this symbol
+    }
+  }
   if (i < segs.length) {
     const g = segs[i], e = ext(g);
     clefX = g.x0;
-    if (e.a < top - s * 0.5 && e.b > bot + s * 0.4) clef = 'G';
+    if (netP) clef = netP.kind;
+    else if (e.a < top - s * 0.5 && e.b > bot + s * 0.4) clef = 'G';
     else if (e.b < bot - s * 0.6) clef = 'F';
     else if (e.h > s * 3.4 && e.a > top - s * 0.6) clef = 'C';
     else clef = e.a < top - s * 0.3 ? 'G' : 'F';
+    // a C clef is centred on its line: alto (middle line) or tenor (fourth line) and others
+    if (clef === 'C' && e.h > s * 3 && e.h < s * 5) clefY = Y0 + (e.a + e.b) / 2;
     end = g.x1 + X0; i++;
   }
   // key signature: accidentals of one kind after the clef, each one piece of ink (they can overlap in x),
@@ -398,7 +415,7 @@ function staffHeader(M, W, H, st, sys, X0, Y0, at) {
     const g = segs[i], e = ext(g);
     if (g.x0 + X0 - end < s * 2.5 && e.h > s * 3.2 && e.h < s * 4.8 && e.a > top - s * 0.6) end = g.x1 + X0;
   }
-  return { clef, clefX, key: key * kind || 0, end: end + s * 0.3 };
+  return { clef, clefX, clefY, key: key * kind || 0, end: end + s * 0.3, net: netP && netP.p };
 }
 
 // ---------------------------------------------------------------- clef changes and accidentals
@@ -407,7 +424,7 @@ function staffHeader(M, W, H, st, sys, X0, Y0, at) {
 //   clef changes inside a line: a treble clef is a tall shape (over 3.6 spaces) crossing the middle of
 //   the staff with no notehead in it; a bass clef a curve in the upper half of the staff with two dots
 //   right of it; accidentals: a shape 1.6 to 3.6 spaces tall just left of a notehead.
-function clefsAndAccidentals(M, W, H, sys, X0, Y0, starts, out) {
+function clefsAndAccidentals(M, W, H, sys, X0, Y0, starts, out, M0) {
   const lab = new Int32Array(W * H), comps = components(M, W, H, lab);
   const heads = out.filter(i => i.kind === 'head');
   const sp = sys.space;
@@ -435,16 +452,38 @@ function clefsAndAccidentals(M, W, H, sys, X0, Y0, starts, out) {
     if (cx < starts[k] - s) continue;
     const y0 = c.y + Y0, y1 = c.y + c.h - 1 + Y0;
     const hasHead = heads.some(h => h.staff === k && holds(c, h.x, h.y));
+    // the header's own clef, seen again in pieces (no clef change stands right after the opening clef)
+    const hc = out.find(o => o.hdr && o.kind === 'clef' && o.staff === k);
+    const nearHdr = hc && c.x + X0 < hc.x + s * 3;
+    // the net has the last word on a clef change: it drops shapes it is sure are something else and names the kind.
+    // It also finds clef changes the shape rules miss (small clefs touching a rest or a note, C clefs): any piece of
+    // ink of a clef's size that it is sure about
+    const useNet = M0 && !globalThis.SF_NO_CLEFNET;
+    let r = null;
+    // (a narrow piece holding a notehead is a note with its stem: not asked)
+    if (useNet && !nearHdr && c.h > s * 1.8 && c.h < s * 8 && c.w > s * 0.8 && c.w < s * 3 && y0 < bot && y1 > top && !(hasHead && c.w < s * 1.6)) {
+      r = clefAt(M0, W, H, c.x + c.w / 2, st.top - Y0, st.bottom - Y0);
+      if (globalThis.SF_CLEFNET_LOG) globalThis.SF_CLEFNET_LOG.push({ k, x: c.x + X0, y: cy, probs: r.probs, crop: Array.from(crop(M0, W, H, c.x + c.w / 2, (st.top + st.bottom) / 2 - Y0, s)) });
+      if (r.kind && r.p >= 0.9) {
+        if (!out.some(o => o.kind === 'clef' && o.mid && o.staff === k && Math.abs(o.x - c.x - X0) < s * 2))
+          out.push({ kind: 'clef', staff: k, a: r.kind, b: 0, x: c.x + X0, y: r.kind === 'C' ? y0 + c.h / 2 : cy, mid: true });
+        continue;
+      }
+    }
+    const clefChange = (a, y) => {
+      if (r && !r.kind && r.p >= 0.8) return false;
+      out.push({ kind: 'clef', staff: k, a, b: 0, x: c.x + X0, y, mid: true }); return true;
+    };
     // treble clef (also a small one before a barline)
-    if (!hasHead && c.h > s * 3.6 && c.h < s * 8 && c.w > s * 1.1 && c.w < s * 2.8 && y0 < top + s && y1 > bot - s * 0.5 && c.n > c.w * c.h * 0.12) {
-      if (strokes(c).length <= 2) { out.push({ kind: 'clef', staff: k, a: 'G', b: 0, x: c.x + X0, y: cy, mid: true }); continue; }
+    if (!nearHdr && !hasHead && c.h > s * 3.6 && c.h < s * 8 && c.w > s * 1.1 && c.w < s * 2.8 && y0 < top + s && y1 > bot - s * 0.5 && c.n > c.w * c.h * 0.12) {
+      if (strokes(c).length <= 2) { if (clefChange('G', cy)) continue; }
     }
     // bass clef: a curve from about the top line down to the second line, two dots on its right
-    if (!hasHead && c.h > s * 1.8 && c.h < s * 3.6 && c.w > s * 1.1 && c.w < s * 2.8 && Math.abs(y0 - top) < s * 0.8 && y1 < bot - s * 0.3) {
+    if (!nearHdr && !hasHead && c.h > s * 1.8 && c.h < s * 3.6 && c.w > s * 1.1 && c.w < s * 2.8 && Math.abs(y0 - top) < s * 0.8 && y1 < bot - s * 0.3) {
       const dots = comps.filter(d => d !== c && d.w < s * 0.6 && d.h < s * 0.6 && d.w > s * 0.15 && d.x >= c.x + c.w - s * 0.3 && d.x < c.x + c.w + s * 0.8);
       const dy = d => d.y + d.h / 2 + Y0;
       if (dots.some(d => Math.abs(dy(d) - (top + s * 0.5)) < s * 0.4) && dots.some(d => Math.abs(dy(d) - (top + s * 1.5)) < s * 0.4)) {
-        out.push({ kind: 'clef', staff: k, a: 'F', b: 0, x: c.x + X0, y: cy, mid: true }); continue;
+        if (clefChange('F', cy)) continue;
       }
     }
     // accidental: right next to a head on its left, about centred on it

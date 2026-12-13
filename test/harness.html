@@ -137,6 +137,14 @@ window.runAlignScan = async (urls, audioUrl) => {
   console.error('check', JSON.stringify(check));
   return { timings: res.timings, events: res.events, ms: performance.now() - t0, notes: score.notes.length, nMeasures: score.measures.length, playOrder: score.playOrder, numbers: score.measures.map(m => m.number) };
 };
+// header clefs read from scanned pages: per system, its first measure and the clef of each staff
+window.scanHeaderClefs = async (urls) => {
+  const { pages, L } = await scanLayout(urls);
+  const { bitmapSymbols } = await import('../js/bitmapnotes.js');
+  const items = bitmapSymbols(pages, L.systems);
+  if (globalThis.SF_CLEFNET_LOG) return globalThis.SF_CLEFNET_LOG;
+  return L.systems.map((s, si) => ({ si, page: s.page, m0: L.measures.findIndex(m => m.system === si), clefs: s.staves.map((_, k) => { const c = items.find(i => i.hdr && i.kind === 'clef' && i.si === si && i.staff === k); return c ? c.a : null; }), p: s.staves.map((_, k) => { const c = items.find(i => i.hdr && i.kind === 'clef' && i.si === si && i.staff === k); return c && c.p != null ? +c.p.toFixed(3) : null; }), mids: items.filter(i => i.mid && i.kind === 'clef' && i.si === si).map(i => [i.staff, i.a, Math.round(i.x)]) }));
+};
 // debug picture of one system: cleaned ink in grey, found symbols in colour
 window.scanDebug = async (urls, si) => {
   const { pages, L } = await scanLayout(urls);

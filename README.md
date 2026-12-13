@@ -85,6 +85,17 @@ The aligner needs the notes. In order of preference:
   scan: rotated, blurred, noisy JPEG), 79–100% of measures were aligned within 0.25 s from the scan alone. Expect
   more misplaced markers than with MusicXML: fix them in the timeline, or use one of the options below for
   difficult scores (orchestral scores, handwriting, very dense textures).
+  Clefs are recognised by a small neural net (`js/clefnet.js`, about 21k weights, a few ms per symbol in the browser).
+  At the start of each staff it looks at the symbols in turn and takes the first one it is sure is a clef. It passes
+  over braces, brackets, bar numbers and stray marks, and names the clef as treble, bass or C. C clefs are placed on
+  their line (alto, tenor…). Within a line it finds clef changes, including small ones that touch a rest or a note,
+  and it drops shapes that only look like clefs. On the six test scans this raised the share of correctly read pitches
+  by 3–9 points on four of them (Haydn .85→.92, Mozart .74→.81, Chopin .73→.76, Debussy .63→.72) and the measures
+  aligned within 0.25 s (Debussy 79→86%, Mozart 93→95%, Haydn 97→100%). Where it is unsure, simple shape rules decide.
+  It was trained only on synthetic staves drawn with eight music fonts and degraded like scans, so it does not depend
+  on one publisher's clef shapes. A font left out of training was read 99.9% right. On a Sibelius orchestral page and
+  a real 1900s engraved scan (Scriabin), it fixed every clef the shape rules got wrong (bassoon, timpani and double
+  bass lines, and treble clefs read as C). See `test/clefnet/` to retrain it.
   Key signatures are checked twice. On the page, a line whose key differs from the lines around it, or from the
   other staves of a piano system, is taken as misread. After the first alignment, each run of lines is checked
   against the recording: a short run read differently from its neighbours takes their key when that sounds better,
@@ -129,6 +140,7 @@ It is optional: Barline reads notes from PDFs and scans itself, and full OMR onl
 | `js/layout.js` | PDF/image loading (pdf.js), staff-line → staff → system → barline detection, fitting measures to MusicXML |
 | `js/pdfnotes.js` | reads notes from the music-font glyphs of notation-software PDFs |
 | `js/bitmapnotes.js` | reads notes from scanned pages (staff-line removal, noteheads, clefs, keys, accidentals, repeats) |
+| `js/clefnet.js` | small neural net that recognises clefs on scanned pages (weights inline, plain-JS inference) |
 | `js/scancheck.js` | checks notes read from the pages against the recording: transpositions, key signatures, doubtful clefs |
 | `js/musicxml.js` | MusicXML / .mxl / MIDI parsing, repeat + volta + D.C./D.S. unfolding, tempo map |
 | `js/audio.js` | decoding, waveform, chroma and decaying onset features (audio and score side) |

@@ -45,6 +45,8 @@ function report(r, truth) {
   if (process.env.RF) await p.addInitScript(`window.__rf = ${process.env.RF}`);
   if (process.env.BL) await p.addInitScript(`window.__bl = ${process.env.BL}`);
   if (process.env.BC) await p.addInitScript(`window.__bc = ${process.env.BC}`);
+  if (process.env.NETLOG) await p.addInitScript('globalThis.SF_CLEFNET_LOG = []');
+  if (process.env.NONET) await p.addInitScript('globalThis.SF_NO_CLEFNET = true');
   await p.goto(`http://localhost:${PORT}/test/harness.html`); await p.waitForFunction('window.ready'); if (process.env.NOVEC) await p.evaluate(() => { window.NOVEC = true; }); if (process.env.DETAIL) await p.evaluate(() => { window.DETAIL = true; });
   if (process.env.CHKLOG) await p.evaluate(() => { globalThis.SF_CHK_LOG = 1; });
   if (process.env.INJECT) await p.evaluate(v => { window.INJECT = v; }, process.env.INJECT); if (process.env.NOCHECK) await p.evaluate(() => { window.NOCHECK = true; }); // NOVEC=1: image detection only
@@ -62,6 +64,8 @@ function report(r, truth) {
       const r = await p.evaluate(([a, u]) => runAlignScan(u, a), [`/assets/${args[0]}`, args.slice(2).map(a => `/assets/${a}`)]);
       console.log(`aligned ${r.events.length} measure events from notes found in the images (${r.nMeasures} measures, ${r.notes} notes) in ${(r.ms / 1000).toFixed(1)}s`);
       report(r, JSON.parse(fs.readFileSync(path.join(assets, args[1]))));
+    } else if (cmd === 'scanclefs') { // scanclefs <page images...>: header clefs per system
+      console.log(JSON.stringify(await p.evaluate(u => scanHeaderClefs(u), args.map(a => `/assets/${a}`))));
     } else if (cmd === 'scandebug') { // scandebug <system index> <out.png> <page images...>
       const r = await p.evaluate(([si, u]) => scanDebug(u, si), [+args[0], args.slice(2).map(a => `/assets/${a}`)]);
       fs.writeFileSync(args[1], Buffer.from(r.png.split(',')[1], 'base64')); console.log('line thickness', r.lt, 'systems', r.systems, 'space', r.sp);
