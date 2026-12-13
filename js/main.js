@@ -16,20 +16,29 @@ let score = null;            // symbolic score from MusicXML / MIDI
 let audioBuffer = null, peaks = null;
 const renderer = new Renderer(project);
 let curTime = 0, playing = false, selEvent = -1, curPage = 0, selLayout = -1;
+// selected In or Out point of the timeline ('in' | 'out' | null)
+let selIO = null;
+let autoEnd = null; // where the aligner found the music to end (the Out point goes back there when reset)
 // selected timing markers (indices into project.events); selEvent is the one shown in the inspector
 let selSet = new Set();
 window.barline = { project, get score() { return score; }, renderer, seek: t => seek(t), get tl() { return tl; }, get selSet() { return selSet; } }; // for debugging / automation
 
-function status(msg) { $('status').textContent = msg; }
+let lastStatus = '';
+function status(msg) { lastStatus = msg; $('status').textContent = msg; $('status').title = msg; }
+// a hint while the mouse is over something in the timeline; the last status comes back when it leaves
+function hint(msg) { $('status').textContent = msg || lastStatus; }
 const fmt = t => { t = Math.max(0, t); const m = Math.floor(t / 60); return `${m}:${(t - m * 60).toFixed(2).padStart(5, '0')}`; };
 const label = i => (score && score.measures[i] && project.measures.length === score.measures.length) ? score.measures[i].number : String(i + 1);
 const duration = () => project.endTime || (audioBuffer ? audioBuffer.duration : (project.events.length ? project.events[project.events.length - 1].t + 2 : 10));
+// the whole recording (the Out point can be dragged up to its end)
+const audioEnd = () => (audioBuffer ? audioBuffer.duration : Math.max(duration(), project.events.length ? project.events[project.events.length - 1].t + 2 : 10));
+function clearSel() { selEvent = -1; selSet = new Set(); selLayout = -1; selIO = null; }
 
 // ------------------------------------------------------------------ undo
 const undoStack = [], redoStack = [];
 const snapshot = () => JSON.stringify({ s: project.systems, m: project.measures, e: project.events, l: project.layouts, st: project.startTime, et: project.endTime, ue: project.userEnd });
 function pushUndo() { undoStack.push(snapshot()); if (undoStack.length > 200) undoStack.shift(); redoStack.length = 0; }
-function restore(snap) { const o = JSON.parse(snap); project.systems = o.s; project.measures = o.m; project.events = o.e; project.layouts = o.l || []; if (o.et !== undefined) { project.startTime = o.st || 0; project.endTime = o.et; project.userEnd = !!o.ue; } selSet = new Set(); selEvent = -1; changed(); }
+function restore(snap) { const o = JSON.parse(snap); project.systems = o.s; project.measures = o.m; project.events = o.e; project.layouts = o.l || []; if (o.et !== undefined) { project.startTime = o.st || 0; project.endTime = o.et; project.userEnd = !!o.ue; } selSet = new Set(); selEvent = -1; selLayout = -1; selIO = null; changed(); }
 function undo() { if (!undoStack.length) return; redoStack.push(snapshot()); restore(undoStack.pop()); }
 function redo() { if (!redoStack.length) return; undoStack.push(snapshot()); restore(redoStack.pop()); }
 
@@ -219,7 +228,8 @@ $('bAlign').onclick = async () => {
     }
     res.chroma = res.bands = null;
     project.events = res.events.filter(e => e.measure < project.measures.length);
-    if (!project.userEnd) project.endTime = Math.min(audioBuffer.duration, res.musicEnd + 1.5);
+    autoEnd = Math.min(audioBuffer.duration, res.musicEnd + 1.5);
+    if (!project.userEnd) project.endTime = autoEnd;
     const extra = [fixes, res.pauses.length ? `${res.pauses.length} pause${res.pauses.length > 1 ? 's' : ''} found` : '', res.musicEnd < res.audioEnd - 3 ? `music ends at ${fmt(res.musicEnd)}` : ''].filter(Boolean).join(', ');
     status(`Aligned ${project.events.length} measures in ${((performance.now() - t0) / 1000).toFixed(1)} s${extra ? ' (' + extra + ')' : ''}. Play it back and drag markers to fix mistakes.`);
     changed();
@@ -231,6 +241,13 @@ function setInOut(isIn) {
   pushUndo();
   if (isIn) project.startTime = Math.max(0, Math.min(curTime, duration() - 0.5));
   else { project.endTime = Math.max(curTime, (project.startTime || 0) + 0.5); project.userEnd = true; }
+  changed();
+}
+// the In point back at the start, the Out point back at the end of the music (or of the recording)
+function resetInOut(isIn) {
+  pushUndo();
+  if (isIn) project.startTime = 0;
+  else { project.endTime = autoEnd ?? audioEnd(); project.userEnd = false; }
   changed();
 }
 $('bIn').onclick = () => setInOut(true);
@@ -290,20 +307,26 @@ function tap(systemTap) {
 // `columns` columns ('auto' = fit as many as the systems' size allows); each also starts a new screen.
 
 const layoutLabel = L => `${L.lines === 'auto' ? 'auto' : L.lines + ' line' + (L.lines > 1 ? 's' : '')}${L.columns === 'auto' ? '' : ' ×' + L.columns + ' col'}`;
-$('bAddLayout').onclick = () => {
+function addLayout(t) {
   pushUndo();
-  project.layouts.push({ t: curTime, lines: 'auto', columns: 'auto' });
-  project.layouts.sort((a, b) => a.t - b.t);
-  selLayout = project.layouts.findIndex(L => L.t === curTime); selEvent = -1; selSet = new Set();
-  status('Layout marker added at the playhead: choose lines and columns in the Timing panel; drag its flag in the ruler to move it.');
+  const L = { t, lines: 'auto', columns: 'auto' };
+  project.layouts.push(L); project.layouts.sort((a, b) => a.t - b.t);
+  clearSel(); selLayout = project.layouts.indexOf(L);
+  status('Layout change added: choose lines and columns in the Timing panel; drag its flag in the ruler to move it, Delete removes it.');
   changed();
-};
+}
+$('bAddLayout').onclick = () => addLayout(curTime);
 $('lyLines').onchange = $('lyCols').onchange = () => {
   const L = project.layouts[selLayout]; if (!L) return;
   pushUndo(); L.lines = $('lyLines').value; L.columns = $('lyCols').value; changed();
 };
-$('lyDel').onclick = () => { if (selLayout < 0) return; pushUndo(); project.layouts.splice(selLayout, 1); selLayout = -1; changed(); };
+$('lyDel').onclick = () => { if (selLayout >= 0) deleteSelection(); };
 function updateInspector() {
+  $('ioInspector').classList.toggle('hidden', !selIO);
+  if (selIO) {
+    $('ioName').textContent = selIO === 'in' ? 'In point' : 'Out point';
+    if (document.activeElement !== $('ioTime')) $('ioTime').value = (selIO === 'in' ? project.startTime || 0 : outTime()).toFixed(2);
+  }
   const L = project.layouts[selLayout];
   $('lyInspector').classList.toggle('hidden', !L);
   if (L) { $('lyTime').textContent = fmt(L.t); $('lyLines').value = String(L.lines); $('lyCols').value = String(L.columns); }
@@ -315,6 +338,16 @@ function updateInspector() {
   if (document.activeElement !== $('evMeasure')) $('evMeasure').value = e.measure + 1;
   if (document.activeElement !== $('evTime')) $('evTime').value = e.t.toFixed(3);
 }
+$('ioTime').onchange = () => {
+  const v = parseFloat($('ioTime').value); if (!selIO || isNaN(v)) return;
+  pushUndo();
+  if (selIO === 'in') project.startTime = Math.max(0, Math.min(v, outTime() - 0.5));
+  else { project.endTime = Math.min(audioEnd(), Math.max(v, (project.startTime || 0) + 0.5)); project.userEnd = true; }
+  changed();
+};
+$('bKeys').onclick = () => $('keysPop').classList.toggle('hidden');
+$('bKeysClose').onclick = () => $('keysPop').classList.add('hidden');
+$('ioReset').onclick = () => { if (selIO) resetInOut(selIO === 'in'); };
 $('evMeasure').onchange = () => {
   const v = parseInt($('evMeasure').value, 10) - 1;
   if (selEvent < 0 || isNaN(v) || v < 0 || v >= project.measures.length) return;
@@ -352,7 +385,7 @@ function bindSettings() {
   $('sW').onchange = $('sH').onchange = () => { S.width = Math.max(64, +$('sW').value); S.height = Math.max(64, +$('sH').value); settingsChanged(); };
 }
 function settingsChanged() {
-  document.querySelector('.lines-only').classList.toggle('hidden', S.mode !== 'lines');
+  document.querySelectorAll('.lines-only').forEach(e => e.classList.toggle('hidden', S.mode !== 'lines'));
   document.querySelector('.scroll-only').classList.toggle('hidden', S.mode !== 'scroll');
   renderer.invalidate(); layoutPreview(); drawPreview(); updateStats();
 }
@@ -364,6 +397,7 @@ const pc = $('pageCanvas'), pctx = pc.getContext('2d');
 const CLEF_NAME = { G: 'treble', F: 'bass', C: 'alto', C4: 'tenor' };
 const keyName = v => (v === 0 ? 'no ♯/♭' : Math.abs(v) + (v > 0 ? '♯' : '♭'));
 let staffLabels = [];
+let hoverSys = -1; // the system under the mouse on the page: its clef labels are shown
 const TRANSP = [0, -2, -3, -7, 3, -9, 2, -5, -14, -12, 12];
 const trName = v => (v === 0 ? 'as written' : `in ${transpName(v)} (${v > 0 ? '+' : '−'}${Math.abs(v)})`);
 let pageScale = 1;
@@ -395,6 +429,7 @@ function drawPage() {
   project.systems.forEach((s, si) => {
     if (s.page !== curPage) return;
     const c = cropRect(project, si), manual = s.cropTop != null || s.cropBot != null;
+    if (!cropping && !manual && si !== hoverSys) return; // only while cropping, when set by hand, or under the mouse
     pctx.save();
     pctx.strokeStyle = manual ? 'rgba(230,120,0,0.95)' : 'rgba(230,120,0,0.6)'; pctx.lineWidth = (cropping ? 2 : 1) * lw;
     pctx.setLineDash([6 * lw, 4 * lw]); pctx.strokeRect(c.x0, c.y0, c.w, c.h); pctx.setLineDash([]);
@@ -424,6 +459,8 @@ function drawPage() {
       const how = st.clef != null || st.key != null || st.transp != null ? 'user' : st.clefAuto != null || st.keyAuto != null || st.transpAuto != null ? 'auto' : 'read';
       const tr = st.transp ?? st.transpAuto ?? 0;
       const doubt = st.clef == null && st.clefDoubt;
+      // labels as read are shown for the line under the mouse; doubtful, corrected and hand-set ones always
+      if (how === 'read' && !doubt && si !== hoverSys) return;
       const txt = `${CLEF_NAME[st.clef ?? st.clefAuto ?? r.clef] || r.clef}${doubt ? '?' : ''} · ${keyName(st.key ?? st.keyAuto ?? r.key ?? 0)}${tr ? ` · in ${transpName(tr)}` : ''}${how === 'user' ? ' ✎' : how === 'auto' ? ' ♪' : ''}`;
       pctx.font = `${11 * lw}px sans-serif`;
       const w = pctx.measureText(txt).width + 8 * lw, x = s.x0 + 2 * lw, y = st.bottom + 3 * lw, h = 15 * lw;
@@ -463,6 +500,7 @@ $('bDelPage').onclick = () => {
   changed();
 };
 new ResizeObserver(() => drawPage()).observe($('pageScroll'));
+pc.addEventListener('mouseleave', () => { if (hoverSys >= 0 && !$('staffFix')) { hoverSys = -1; drawPage(); } });
 
 // editor for one staff's clef and key signature (scans): "auto" = as read from the image / corrected from the audio
 function openStaffFix(lab, ev) {
@@ -531,6 +569,8 @@ function cropHit(p) {
 pc.addEventListener('mousemove', ev => {
   const p = pagePoint(ev);
   if (drag) return pageDrag(p);
+  const hs = systemAt(p, 10 / pageScale);
+  if (hs !== hoverSys) { hoverSys = hs; drawPage(); }
   if (tool() === 'crop') { pc.style.cursor = cropHit(p) ? 'ns-resize' : 'default'; return; }
   if (tool() === 'select' && staffLabels.some(l => p.x >= l.x0 && p.x <= l.x1 && p.y >= l.y0 && p.y <= l.y1)) { pc.style.cursor = 'pointer'; return; }
   const h = tool() === 'select' ? hitTest(p) : null;
@@ -683,12 +723,32 @@ function drawTimeline() {
     const txt = layoutLabel(L); c.font = 'bold 10px sans-serif'; const tw = c.measureText(txt).width;
     c.fillRect(x, 1, tw + 8, RULER - 2); c.fillStyle = '#121419'; c.fillText(txt, x + 4, RULER - 5);
   });
+  // In and Out points: a line with a flag in the ruler, always shown so they can be dragged in from the ends
+  for (const which of ['in', 'out']) {
+    const t = which === 'in' ? project.startTime || 0 : outTime(), x = Math.round(tx(t)) + 0.5;
+    if (x < -60 || x > W + 60) continue;
+    const sel = selIO === which, col = sel ? '#ffffff' : '#38bdf8';
+    c.strokeStyle = c.fillStyle = col; c.lineWidth = sel ? 3 : 2;
+    c.beginPath(); c.moveTo(x, 0); c.lineTo(x, H); c.stroke();
+    c.font = 'bold 10px sans-serif';
+    const txt = which === 'in' ? '[ In' : 'Out ]', tw = c.measureText(txt).width + 8, fx = which === 'in' ? x : x - tw;
+    c.fillRect(fx, 1, tw, RULER - 2); c.fillStyle = '#121419'; c.fillText(txt, fx + 4, RULER - 5);
+  }
   if (tl.drag && tl.drag.type === 'band') { c.fillStyle = 'rgba(255,255,255,0.12)'; c.fillRect(Math.min(tl.drag.x0, tl.drag.x1), RULER, Math.abs(tl.drag.x1 - tl.drag.x0), H - RULER); }
   // playhead
   const px = tx(curTime); c.fillStyle = '#e0245e'; c.fillRect(px - 1, 0, 2, H);
   $('timeLabel').textContent = fmt(curTime);
 }
 new ResizeObserver(drawTimeline).observe(tc);
+const outTime = () => project.endTime || duration();
+// the In or Out point at x: its flag in the ruler, or its line below
+function ioAt(x, y) {
+  const xi = tx(project.startTime || 0), xo = tx(outTime());
+  if (y < RULER) { if (x >= xi - 3 && x <= xi + 30) return 'in'; if (x >= xo - 34 && x <= xo + 3) return 'out'; return null; }
+  const di = Math.abs(x - xi), dO = Math.abs(x - xo);
+  if (Math.min(di, dO) > 5) return null;
+  return di <= dO ? 'in' : 'out';
+}
 function markerAt(x) {
   let best = -1, bd = 6;
   project.events.forEach((e, k) => { const d = Math.abs(tx(e.t) - x); if (d < bd) { bd = d; best = k; } });
@@ -706,12 +766,16 @@ function layoutAt(x) {
 }
 tc.addEventListener('mousedown', ev => {
   const r = tc.getBoundingClientRect(), x = ev.clientX - r.left, y = ev.clientY - r.top;
+  closeCtxMenu();
+  if (ev.button !== 0) return;
   if (y < RULER) {
+    const io = ioAt(x, y);
+    if (io) { clearSel(); selIO = io; tl.drag = { type: 'io', which: io, moved: false }; updateInspector(); drawTimeline(); return; }
     const li = layoutAt(x);
-    if (li >= 0) { selLayout = li; selEvent = -1; selSet = new Set(); tl.drag = { type: 'layout', i: li, moved: false }; updateInspector(); drawTimeline(); return; }
-    tl.drag = { type: 'pan', x, t0: tl.t0 }; return;
+    if (li >= 0) { clearSel(); selLayout = li; tl.drag = { type: 'layout', i: li, moved: false }; updateInspector(); drawTimeline(); return; }
+    tl.drag = { type: 'pan', x, t0: tl.t0 }; tc.style.cursor = 'grabbing'; return;
   }
-  selLayout = -1;
+  selLayout = -1; selIO = null;
   const ek = endAt(x);
   if (ek >= 0 && markerAt(x) < 0) { tl.drag = { type: 'end', k: ek, moved: false }; return; }
   const k = markerAt(x);
@@ -729,15 +793,27 @@ tc.addEventListener('mousedown', ev => {
     tl.drag = { type: 'marker', k, ks, t0: ks.map(i => project.events[i].t), x0: x, stretch, moved: false };
     updateInspector(); drawTimeline(); return;
   }
+  const io = ioAt(x, y);
+  if (io) { clearSel(); selIO = io; tl.drag = { type: 'io', which: io, moved: false }; updateInspector(); drawTimeline(); return; }
   if (ev.shiftKey) { tl.drag = { type: 'band', x0: x, x1: x, base: new Set(selSet) }; return; } // box select
-  selEvent = -1; selSet = new Set(); updateInspector();
+  clearSel(); updateInspector();
   tl.drag = { type: 'seek' }; seek(tt(x));
 });
 window.addEventListener('mousemove', ev => {
   const r = tc.getBoundingClientRect(), x = ev.clientX - r.left;
-  if (!tl.drag) { tc.style.cursor = (ev.target === tc && markerAt(x) >= 0) ? 'ew-resize' : 'default'; return; }
+  if (!tl.drag) { if (ev.target === tc) timelineHover(x, ev.clientY - r.top); return; }
   if (tl.drag.type === 'pan') { tl.t0 = Math.max(0, tl.drag.t0 - (x - tl.drag.x) / tl.pps); drawTimeline(); }
   else if (tl.drag.type === 'seek') seek(tt(x));
+  else if (tl.drag.type === 'io') {
+    const d = tl.drag;
+    if (!d.moved) { pushUndo(); d.moved = true; }
+    // snaps to the playhead
+    let t = Math.abs(x - tx(curTime)) < 6 ? curTime : tt(x);
+    if (d.which === 'in') project.startTime = Math.max(0, Math.min(t, outTime() - 0.5));
+    else { project.endTime = Math.min(audioEnd(), Math.max(t, (project.startTime || 0) + 0.5)); project.userEnd = true; }
+    hint(`${d.which === 'in' ? 'In' : 'Out'} point: ${fmt(d.which === 'in' ? project.startTime : project.endTime)}`);
+    renderer.invalidate(); drawTimeline(); drawPreview(); updateInspector();
+  }
   else if (tl.drag.type === 'layout') {
     if (!tl.drag.moved) { pushUndo(); tl.drag.moved = true; }
     project.layouts[tl.drag.i].t = Math.max(0, tt(x));
@@ -779,7 +855,81 @@ window.addEventListener('mousemove', ev => {
     updateInspector(); drawTimeline();
   }
 });
-window.addEventListener('mouseup', () => { const d = tl.drag; tl.drag = null; if (d && (d.type === 'marker' || d.type === 'layout' || d.type === 'end') && d.moved) changed(); else if (d && d.type === 'band') drawTimeline(); });
+window.addEventListener('mouseup', () => {
+  const d = tl.drag; tl.drag = null;
+  if (d && d.type === 'pan') tc.style.cursor = 'grab';
+  if (d && (d.type === 'marker' || d.type === 'layout' || d.type === 'end' || d.type === 'io') && d.moved) changed(); else if (d && d.type === 'band') drawTimeline();
+});
+// what is under the mouse: cursor and a hint in the status line
+function timelineHover(x, y) {
+  let cur = 'default', h = '';
+  const io = ioAt(x, y), li = y < RULER ? layoutAt(x) : -1, k = y >= RULER ? markerAt(x) : -1, ek = y >= RULER && k < 0 ? endAt(x) : -1;
+  if (k >= 0) { cur = 'ew-resize'; h = `Measure ${label(project.events[k].measure)} at ${fmt(project.events[k].t)}: drag to move · Delete removes it · right-click for more`; }
+  else if (io) { cur = 'ew-resize'; h = `${io === 'in' ? 'In' : 'Out'} point: drag to move (snaps to the playhead) · Delete resets it`; }
+  else if (li >= 0) { cur = 'ew-resize'; h = 'Layout change: drag to move · click to set lines and columns · Delete removes it'; }
+  else if (ek >= 0) { cur = 'ew-resize'; h = 'End of a measure before a pause: drag to adjust · Shift+E at the playhead removes it'; }
+  else if (y < RULER) { cur = 'grab'; h = 'Ruler: drag to scroll · double-click to add a layout change here'; }
+  else h = 'Click to move the playhead · Shift-drag to select markers · right-click to add markers';
+  tc.style.cursor = cur; hint(h);
+}
+tc.addEventListener('mouseleave', () => { if (!tl.drag) hint(''); });
+tc.addEventListener('dblclick', ev => {
+  const r = tc.getBoundingClientRect(), x = ev.clientX - r.left, y = ev.clientY - r.top;
+  if (y < RULER && layoutAt(x) < 0 && !ioAt(x, y)) addLayout(tt(x));
+});
+
+// right-click menu: what can be done with the marker under the mouse, or at that time
+let ctxMenu = null;
+function closeCtxMenu() { if (ctxMenu) { ctxMenu.remove(); ctxMenu = null; } }
+function openCtxMenu(ev, items) {
+  closeCtxMenu();
+  const m = document.createElement('div'); m.className = 'ctxMenu';
+  for (const it of items) {
+    if (it === '-') { m.appendChild(document.createElement('hr')); continue; }
+    const b = document.createElement('button'); b.textContent = it.label; if (it.danger) b.className = 'danger';
+    b.onclick = () => { closeCtxMenu(); it.run(); }; m.appendChild(b);
+  }
+  document.body.appendChild(m); ctxMenu = m;
+  const w = m.offsetWidth, h = m.offsetHeight;
+  m.style.left = Math.min(ev.clientX, innerWidth - w - 4) + 'px'; m.style.top = Math.max(4, Math.min(ev.clientY, innerHeight - h - 4)) + 'px';
+}
+document.addEventListener('mousedown', ev => { if (ctxMenu && !ctxMenu.contains(ev.target)) closeCtxMenu(); }, true);
+tc.addEventListener('contextmenu', ev => {
+  ev.preventDefault();
+  const r = tc.getBoundingClientRect(), x = ev.clientX - r.left, y = ev.clientY - r.top, t = Math.max(0, tt(x));
+  const k = y >= RULER ? markerAt(x) : -1, io = ioAt(x, y), li = layoutAt(x);
+  const here = [
+    { label: 'Add a measure marker here', run: () => { seek(t); tap(false); } },
+    { label: 'Add a line change here', run: () => { seek(t); tap(true); } },
+    { label: 'Add a layout change here', run: () => addLayout(t) },
+    '-',
+    { label: 'Set In point here', run: () => { seek(t); setInOut(true); } },
+    { label: 'Set Out point here', run: () => { const c = curTime; curTime = Math.min(t, audioEnd()); setInOut(false); curTime = Math.min(c, duration()); changed(); } },
+  ];
+  if (k >= 0) {
+    if (!selSet.has(k)) { clearSel(); selSet = new Set([k]); selEvent = k; }
+    const n = selSet.size;
+    openCtxMenu(ev, [
+      { label: n > 1 ? `Delete ${n} selected markers` : `Delete marker (measure ${label(project.events[k].measure)})`, danger: true, run: deleteSelection },
+      { label: 'Delete all markers after this one', danger: true, run: () => { pushUndo(); const t0 = project.events[k].t; project.events = project.events.filter(e => e.t <= t0); clearSel(); changed(); } },
+      { label: 'Play from here', run: () => { seek(project.events[k].t); play(); } },
+    ]);
+  } else if (io) {
+    clearSel(); selIO = io;
+    openCtxMenu(ev, [{ label: io === 'in' ? 'Reset In point (start of the recording)' : 'Reset Out point (end of the music)', danger: true, run: () => resetInOut(io === 'in') }]);
+  } else if (y < RULER && li >= 0) {
+    clearSel(); selLayout = li;
+    openCtxMenu(ev, [{ label: 'Delete layout change', danger: true, run: deleteSelection }]);
+  } else openCtxMenu(ev, here);
+  updateInspector(); drawTimeline();
+});
+// Delete: whatever is selected in the timeline
+function deleteSelection() {
+  if (selSet.size) { pushUndo(); project.events = project.events.filter((_, i) => !selSet.has(i)); clearSel(); changed(); return true; }
+  if (selLayout >= 0) { pushUndo(); project.layouts.splice(selLayout, 1); clearSel(); changed(); return true; }
+  if (selIO) { const w = selIO; selIO = null; resetInOut(w === 'in'); return true; }
+  return false;
+}
 tc.addEventListener('wheel', ev => {
   ev.preventDefault();
   const r = tc.getBoundingClientRect(), x = ev.clientX - r.left;
@@ -859,9 +1009,7 @@ window.addEventListener('keydown', ev => {
   if (k === ' ') { ev.preventDefault(); playing ? stop() : play(); }
   else if (k === 'm' || k === 'M') tap(false);
   else if (k === 's' || k === 'S') tap(true);
-  else if ((k === 'Delete' || k === 'Backspace') && selSet.size) {
-    pushUndo(); project.events = project.events.filter((_, i) => !selSet.has(i)); selSet = new Set(); selEvent = -1; changed();
-  }
+  else if (k === 'Delete' || k === 'Backspace') { if (deleteSelection()) ev.preventDefault(); }
   else if ((k === 'ArrowLeft' || k === 'ArrowRight') && selSet.size) {
     // nudge the selection; it does not pass the markers around it
     ev.preventDefault(); pushUndo();
@@ -882,7 +1030,7 @@ window.addEventListener('keydown', ev => {
     if (ev.shiftKey) delete E[i].end; else if (curTime > E[i].t + 0.05) E[i].end = curTime;
     changed();
   }
-  else if (k === 'Escape' && selSet.size) { selSet = new Set(); selEvent = -1; updateInspector(); drawTimeline(); }
+  else if (k === 'Escape') { closeCtxMenu(); clearSel(); updateInspector(); drawTimeline(); }
   else if ((ev.ctrlKey || ev.metaKey) && (k === 'a' || k === 'A') && project.events.length) {
     ev.preventDefault(); selSet = new Set(project.events.map((_, i) => i)); selEvent = 0; updateInspector(); drawTimeline();
   }

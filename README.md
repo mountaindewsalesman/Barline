@@ -29,7 +29,9 @@ audio ─────────────────► chroma + onsets ─
      the measures in between are spread over the system automatically.
    * **Spread evenly** as a rough start, then fix markers.
    The timeline shows one marker per measure (orange = a new line starts). Drag markers, edit the selected one
-   (measure number, time), press Del to delete, use ←/→ to nudge, and Ctrl+Z to undo.
+   (measure number, time), press Del to delete, use ←/→ to nudge, and Ctrl+Z to undo. Right-click a marker to delete it
+   (or everything after it), or empty timeline to add a measure marker, a line change, a layout change or the In/Out
+   point there. Hovering over anything in the timeline says what it does, and **?** lists all shortcuts.
    To fix a run of markers that are off by the same amount, select them together: Shift-drag on empty timeline
    (box select), Ctrl/⌘-click to toggle one, Shift-click for a range, Ctrl/⌘-A for all. Dragging any selected marker
    moves them all; Alt-drag on the first or last one stretches the selection about the other end. ←/→ and Del act on the
@@ -41,14 +43,16 @@ audio ─────────────────► chroma + onsets ─
    ends where the music does. The score may finish before the recording does, so applause or an encore after the piece
    (or talking before it) is left unmatched and the video's end is set just after the music. Press E to end the measure
    under the playhead at that point (Shift+E removes it), and drag the dashed line to adjust it. **[ In** / **Out ]**
-   (keys [ and ]) set where the aligned audio and the exported video start and end. Repeats are handled by
+   (keys [ and ]) set where the aligned audio and the exported video start and end. Their blue flags are always in
+   the ruler: drag them in from the ends (they snap to the playhead), click one to type a time, and Del resets it. Repeats are handled by
    pointing markers at the measure that is played (auto-align unfolds repeats, voltas and D.C./D.S. from the MusicXML).
 3. **Video**: pick the output format (16:9, 9:16, 1:1, 4:3, 21:9, custom) and a style:
    * **Lines**: systems shown a screen at a time. With *Lines: auto*, each screen holds as many upcoming systems as fit
      without making any of them noticeably smaller, side by side when they are tall. A quartet passage may then show 3
      lines and a full-orchestra passage 2 side by side. *Columns* forces lines side by side. For a different layout in
-     one passage, press **＋ Layout** in the timeline at that point and choose lines and columns in the Timing panel. The
-     flag in the ruler can be dragged, and every flag starts a new screen.
+     one passage, press **＋ Layout** in the timeline at that point (or double-click the ruler there) and choose lines and
+     columns in the Timing panel. The purple flag in the ruler can be dragged, Del removes the selected one, and every
+     flag starts a new screen.
      *staggered* = half-page turns (the line that just finished is replaced while you play the next one),
      *paged* = the whole screen turns at once, *rolling* = lines scroll up smoothly (single column).
    * **Crop**: each line is cropped to everything printed with it (notes far above or below, slurs, dynamics, tempo

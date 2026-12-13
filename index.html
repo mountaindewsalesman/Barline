@@ -10,7 +10,7 @@
 <header>
   <h1>Barline</h1>
   <div class="files">
-    <label class="btn">Score (PDF / images)<input type="file" id="fScore" accept=".pdf,image/*" multiple hidden></label>
+    <label class="btn" title="A PDF, or page images (scans, photos)">Score (PDF / images)<input type="file" id="fScore" accept=".pdf,image/*" multiple hidden></label>
     <label class="btn" title="An audio file, or a video: its soundtrack is used">Audio / video<input type="file" id="fAudio" accept="audio/*,video/*,.mkv" hidden></label>
     <label class="btn" title="Optional: MusicXML from OMR (Audiveris) or notation software, or a MIDI file. Needed for automatic alignment.">MusicXML / MIDI<input type="file" id="fSym" accept=".xml,.musicxml,.mxl,.mid,.midi" hidden></label>
     <span class="sep"></span>
@@ -26,24 +26,32 @@
       <h2>1 · Layout</h2>
       <div class="row"><label>Staves / system</label>
         <select id="sStaves"><option value="0">auto (brackets)</option><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option><option>8</option><option>10</option><option>12</option></select></div>
-      <button id="bDetect">Detect systems &amp; barlines</button>
-      <button id="bFit" title="Use the MusicXML's system breaks and measure counts to fix barlines">Fit measures to MusicXML</button>
-      <div class="tools" id="tools">
-        <label><input type="radio" name="tool" value="select" checked> Select / drag</label>
-        <label><input type="radio" name="tool" value="addbar"> Add barline</label>
-        <label><input type="radio" name="tool" value="delbar"> Remove barline</label>
-        <label><input type="radio" name="tool" value="addsys"> Draw system</label>
-        <label><input type="radio" name="tool" value="delsys"> Delete system</label>
-        <label title="Drag the top or bottom edge of a line's crop (what the video shows); double-click a line to return to the automatic crop"><input type="radio" name="tool" value="crop"> Crop</label>
+      <div class="btnRow">
+        <button id="bDetect" title="Find the systems (lines) and barlines on every page">Detect</button>
+        <button id="bFit" title="Use the MusicXML's system breaks and measure counts to fix barlines">Fit to MusicXML</button>
+      </div>
+      <div class="tools" id="tools" role="radiogroup" aria-label="Page tool">
+        <label title="Click a measure to jump there; drag barlines and system edges; click a staff's clef label to fix it"><input type="radio" name="tool" value="select" checked>↖ Select</label>
+        <label title="Click inside a measure to split it; keep the button down to slide the new barline"><input type="radio" name="tool" value="addbar">＋ Barline</label>
+        <label title="Click a barline to remove it"><input type="radio" name="tool" value="delbar">− Barline</label>
+        <label title="Drag a box around a line the detection missed"><input type="radio" name="tool" value="addsys">＋ System</label>
+        <label title="Click a system to delete it"><input type="radio" name="tool" value="delsys">− System</label>
+        <label title="Drag the top or bottom edge of a line's crop (what the video shows); double-click a line to return to the automatic crop"><input type="radio" name="tool" value="crop">⬚ Crop</label>
       </div>
       <p class="stat" id="layoutStat">No score loaded.</p>
     </section>
 
     <section>
       <h2>2 · Timing</h2>
-      <button id="bAlign" title="Needs audio, plus a MusicXML/MIDI, a notation-software PDF or a scan to read the notes from">Auto-align to audio</button>
-      <button id="bSpread" title="Spread measures evenly over the audio as a starting point">Spread evenly</button>
-      <button id="bClearAfter" title="Remove timing markers after the playhead, e.g. before tapping">Clear markers after playhead</button>
+      <button id="bAlign" class="primary" title="Needs audio, plus a MusicXML/MIDI, a notation-software PDF or a scan to read the notes from">Auto-align to audio</button>
+      <div class="btnRow">
+        <button id="bSpread" title="Spread measures evenly over the audio as a starting point">Spread evenly</button>
+        <button id="bClearAfter" title="Remove timing markers after the playhead, e.g. before tapping them in with M">Clear after playhead</button>
+      </div>
+      <div id="ioInspector" class="inspector hidden">
+        <div class="row"><label id="ioName">In point</label><input id="ioTime" type="number" step="0.01" min="0"> s</div>
+        <div class="row"><label></label><button id="ioReset">Reset</button></div>
+      </div>
       <div id="evInspector" class="inspector hidden">
         <div class="row"><label>Marker</label><span id="evIdx"></span></div>
         <div class="row"><label>Measure #</label><input id="evMeasure" type="number" min="1"></div>
@@ -53,22 +61,9 @@
         <div class="row"><label>Layout from</label><span id="lyTime"></span></div>
         <div class="row"><label>Lines</label><select id="lyLines"><option value="auto">auto (fit)</option><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option></select></div>
         <div class="row"><label>Columns</label><select id="lyCols"><option value="auto">auto</option><option>1</option><option>2</option><option>3</option></select></div>
-        <div class="row"><label></label><button id="lyDel">Remove layout marker</button></div>
+        <div class="row"><label></label><button id="lyDel">Remove layout change</button></div>
       </div>
       <p class="stat" id="timingStat"></p>
-      <details><summary>Keys</summary>
-        <ul class="keys">
-          <li><b>Space</b> play / pause</li>
-          <li><b>M</b> tap: next measure starts now</li>
-          <li><b>S</b> tap: next <i>system</i> starts now</li>
-          <li><b>Del</b> delete selected marker</li>
-          <li><b>← →</b> nudge marker (Shift = more)</li>
-          <li><b>Ctrl+Z / Ctrl+Y</b> undo / redo</li>
-          <li>Click a measure in the page to seek; drag markers in the timeline; wheel zooms the timeline.</li>
-          <li>Select several markers with Shift-drag on empty timeline (box), Ctrl/⌘-click (toggle), Shift-click (range) or Ctrl/⌘-A; dragging one moves them all, Alt-drag on the first or last stretches them, ←/→ nudges, Delete removes, Esc clears.</li>
-          <li>[ / ] set the In and Out points at the playhead (cut talking, applause or an encore). E ends the measure under the playhead there, so the cursor waits at its barline through a pause (Shift+E removes it); drag the dashed grey line to adjust.</li>
-        </ul>
-      </details>
     </section>
 
     <section>
@@ -86,7 +81,6 @@
         <div class="row"><label>Lines shown</label><select id="sLines"><option value="auto">auto (fit)</option><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option></select></div>
         <div class="row"><label>Columns</label><select id="sCols" title="Lines side by side: auto puts tall (orchestral) systems next to each other when that does not make them smaller"><option value="auto">auto</option><option>1</option><option>2</option><option>3</option></select></div>
         <div class="row"><label>Turn style</label><select id="sLineMode"><option value="staggered">staggered (half-page)</option><option value="paged">paged</option><option value="rolling">rolling</option></select></div>
-        <div class="row"><label>Dim other lines</label><input id="sDim" type="checkbox"></div>
       </div>
       <div class="scroll-only hidden">
         <div class="row"><label>Constant speed</label><input id="sStretch" type="checkbox" title="Stretch each measure to its duration so the score scrolls at constant speed"></div>
@@ -94,10 +88,13 @@
         <div class="row"><label>Playhead</label><input id="sPlayhead" type="range" min="0.1" max="0.9" step="0.01" value="0.33"></div>
         <div class="row"><label>Strip height</label><input id="sStripH" type="range" min="0.3" max="1" step="0.01" value="0.55"></div>
       </div>
+      <details class="more"><summary>More options</summary>
       <div class="row"><label>Crop padding</label><input id="sPad" type="range" min="0" max="4" step="0.1" title="Margin around the printed marks of each line, in staff spaces" value="1"></div>
       <div class="row"><label>Crop gap</label><input id="sGap" type="range" min="1" max="10" step="0.5" value="3" title="White space, in staff spaces, that ends a line's marks above and below it. Raise it if tempo marks or rehearsal letters printed far from the staff are cut off. Edges can also be dragged per line with the Crop tool."></div>
+      <div class="row lines-only"><label>Dim other lines</label><input id="sDim" type="checkbox"></div>
       <div class="row"><label>Cursor</label><select id="sCursor"><option value="both">bar + measure box</option><option value="bar">bar</option><option value="box">measure box</option><option value="none">none</option></select></div>
       <div class="row"><label>Colours</label><input id="sCurColor" type="color" value="#e0245e" title="cursor"> <input id="sBoxColor" type="color" value="#ffc800" title="measure box"> <input id="sBg" type="color" value="#ffffff" title="background"></div>
+      </details>
     </section>
 
     <section>
@@ -127,17 +124,35 @@
 
   <section id="timelinePane">
     <div class="paneBar">
-      <button id="bPlay">▶ Play</button>
-      <button id="bZoomIn">＋</button><button id="bZoomOut">－</button><button id="bZoomFit">fit</button>
-      <button id="bIn" title="Set the In point at the playhead ([): audio before it is not aligned and not in the video">[ In</button><button id="bOut" title="Set the Out point at the playhead (]): audio after it (an encore, applause) is not aligned and not in the video">Out ]</button>
-      <button id="bAddLayout" title="Change the line layout (lines, columns) from the playhead on: for passages with more or fewer staves">＋ Layout</button>
-      <span class="grow"></span>
+      <button id="bPlay" class="play" title="Play / pause (Space)">▶ Play</button>
+      <span class="group"><button id="bZoomOut" title="Zoom out (mouse wheel)">－</button><button id="bZoomFit" title="Show the whole recording">fit</button><button id="bZoomIn" title="Zoom in (mouse wheel)">＋</button></span>
+      <span class="group"><button id="bIn" title="Set the In point at the playhead ([). Audio before it is not aligned and not in the video. You can also drag the blue [ In flag.">[ In</button><button id="bOut" title="Set the Out point at the playhead (]). Audio after it (an encore, applause) is not aligned and not in the video. You can also drag the blue Out ] flag.">Out ]</button></span>
+      <button id="bAddLayout" title="Change the line layout (lines, columns) from the playhead on, for passages with more or fewer staves. Or double-click the ruler.">＋ Layout</button>
       <span id="status"></span>
+      <button id="bKeys" class="ghost" title="Mouse and keyboard shortcuts">?</button>
     </div>
     <canvas id="timeline"></canvas>
   </section>
 </main>
 
+<div id="keysPop" class="hidden">
+  <div class="kpHead"><b>Timeline shortcuts</b><button id="bKeysClose" class="ghost">✕</button></div>
+  <table>
+    <tr><td><kbd>Space</kbd></td><td>play / pause</td></tr>
+    <tr><td>click</td><td>move the playhead (click a measure on the page to jump to it)</td></tr>
+    <tr><td>drag a marker</td><td>move it; drag the blue <b>[ In</b> / <b>Out ]</b> flags and purple layout flags the same way</td></tr>
+    <tr><td>right-click</td><td>add, delete or reset the marker under the mouse, or add one there</td></tr>
+    <tr><td><kbd>Del</kbd></td><td>delete the selected marker(s), layout change, or reset the selected In/Out point</td></tr>
+    <tr><td><kbd>M</kbd> / <kbd>S</kbd></td><td>tap while playing: next measure / next line starts now</td></tr>
+    <tr><td><kbd>[</kbd> / <kbd>]</kbd></td><td>In / Out point at the playhead</td></tr>
+    <tr><td><kbd>E</kbd> (<kbd>Shift+E</kbd>)</td><td>the measure under the playhead ends here, before a pause (remove that end)</td></tr>
+    <tr><td><kbd>←</kbd> <kbd>→</kbd></td><td>nudge the selection (Shift: more)</td></tr>
+    <tr><td>Shift-drag</td><td>select markers in a box; Ctrl/⌘-click toggles, Shift-click selects a range, Ctrl/⌘+A all</td></tr>
+    <tr><td>Alt-drag</td><td>on the first or last selected marker: stretch the selection</td></tr>
+    <tr><td>wheel</td><td>zoom (Shift+wheel or drag the ruler: scroll); double-click the ruler: add a layout change</td></tr>
+    <tr><td><kbd>Ctrl+Z</kbd> / <kbd>Ctrl+Y</kbd></td><td>undo / redo</td></tr>
+  </table>
+</div>
 <script type="module" src="js/main.js"></script>
 </body>
 </html>
