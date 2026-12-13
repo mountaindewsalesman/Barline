@@ -334,8 +334,12 @@ pc.addEventListener('mousedown', ev => {
     const mi = project.measures.findIndex(m => m.system === si && p.x > m.x0 && p.x < m.x1); if (mi < 0) return;
     pushUndo();
     const m = project.measures[mi];
-    project.measures.push({ system: si, x0: p.x, x1: m.x1 }); m.x1 = p.x;
-    reindex(); changed(); return;
+    const nm = { system: si, x0: p.x, x1: m.x1 }; project.measures.push(nm); m.x1 = p.x;
+    reindex();
+    // keep the mouse button down to slide the new barline into place
+    const b = project.measures.indexOf(nm), a = project.measures.indexOf(m);
+    if (a >= 0 && b >= 0) drag = { type: 'bar', si: nm.system, a, b };
+    changed(); return;
   }
   if (T === 'delbar') {
     const h = hitTest(p); if (!h || h.type !== 'bar') return;

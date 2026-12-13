@@ -219,30 +219,8 @@ export function analyzePage(canvas, opts = {}) {
   systems.push(cur);
   if (!(opts.stavesPerSystem > 0)) mergeStrays(systems);
 
-  // A stem through a full-height chord can look like a barline; a barline has no noteheads attached.
-  // Look at the strips just left and right of the candidate, ignoring the staff-line rows: if either
-  // side is mostly ink in some staff, it is a stem.
-  const besideNoteheads = (sts, xa, xe) => {
-    const d0 = 2, d1 = Math.max(d0 + 2, Math.round(space * 0.6));
-    let heads = 0;
-    for (const st of sts) {
-      const tol = Math.max(1, Math.round(st.space * 0.2));
-      const onLine = y => st.lines.some(ly => Math.abs(y - ly) <= tol);
-      for (const [a, b] of [[xa - d1, xa - d0], [xe + d0, xe + d1]]) {
-        let ink = 0, tot = 0;
-        for (let y = Math.round(st.top); y <= Math.round(st.bottom); y++) {
-          if (onLine(y)) continue;
-          for (let x = Math.max(0, a); x <= Math.min(w - 1, b); x++) { tot++; ink += B(x, y); }
-        }
-        if (tot && ink / tot > 0.2) { heads++; break; }
-      }
-    }
-    // in a big score some staff nearly always has a note right by a barline: need a third of them
-    return heads >= Math.max(1, Math.ceil(sts.length / 3));
-  };
-
   // 5. Barlines in each system.
-  const result = systems.map(sts => {
+  const pre = systems.map(sts => {
     const x0 = Math.min(...sts.map(s => s.x0)), x1 = Math.max(...sts.map(s => s.x1));
     const y0 = sts[0].top, y1 = sts[sts.length - 1].bottom;
     const isBar = new Uint8Array(w);
@@ -280,13 +258,40 @@ export function analyzePage(canvas, opts = {}) {
       isBar[x] = ok ? 1 : 0;
     }
     // group adjacent columns, reject thick blobs (beams/noteheads) by checking width
-    const cands = [];
+    const runs = [];
     for (let x = x0; x <= x1; x++) {
       if (!isBar[x]) continue;
       let e = x; while (e + 1 <= x1 && isBar[e + 1]) e++;
-      if (e - x + 1 <= space * 0.8 && !besideNoteheads(sts, x, e)) cands.push((x + e) / 2);
+      if (e - x + 1 <= space * 0.8) runs.push([x, e]);
       x = e;
     }
+    // Barlines run unbroken through the gaps between the staves they join (the whole grand staff,
+    // or each instrument group in a score); stems stop at their own staff. Learn which gaps the
+    // barlines bridge (at least two candidates other than the opening line cross it), then keep only
+    // candidates that are continuous through every such gap, allowing for printing breaks.
+    const gapBridged = (g, xa, xe) => {
+      const ya = Math.round(sts[g].bottom) + 1, yb = Math.round(sts[g + 1].top) - 1;
+      if (yb < ya) return true;
+      for (let x = Math.max(0, xa - lean); x <= Math.min(w - 1, xe + lean); x++) {
+        let n = 0; for (let y = ya; y <= yb; y++) n += faint(x, y) ? 1 : 0;
+        if (n >= (yb - ya + 1) * 0.8) return true;
+      }
+      return false;
+    };
+    const bridges = runs.map(([xa, xe]) => sts.slice(1).map((_, g) => gapBridged(g, xa, xe)));
+    return { x0, x1, y0, y1, sts, runs, bridges };
+  });
+  // Barline style is the same across a page: pool the votes of all systems with the same number of
+  // staves (a system holding a single bar has only its closing barline to vote with).
+  const votes = new Map();
+  for (const r of pre) {
+    const v = votes.get(r.sts.length) || new Array(r.sts.length - 1).fill(0);
+    r.runs.forEach(([xa], k) => { if (xa - r.x0 >= space * 1.5) r.bridges[k].forEach((b, g) => { if (b) v[g]++; }); });
+    votes.set(r.sts.length, v);
+  }
+  const result = pre.map(({ x0, x1, y0, y1, sts, runs, bridges }) => {
+    const barred = votes.get(sts.length).map(n => n >= 2);
+    const cands = runs.filter((_, k) => barred.every((need, g) => !need || bridges[k][g])).map(([xa, xe]) => (xa + xe) / 2);
     // merge double / repeat barlines; drop the system's opening line
     const merged = [];
     for (const c of cands) {
