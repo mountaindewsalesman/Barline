@@ -4,6 +4,7 @@ import { loadMusicXMLFile, parseMIDI } from '../js/musicxml.js';
 import { alignScoreToAudio } from '../js/align.js';
 import { loadScoreFiles, analyzePage, buildLayout } from '../js/layout.js';
 async function fileFrom(url) { const r = await fetch(url); if (!r.ok) throw new Error(url + ' ' + r.status); return new File([await r.blob()], url.split('/').pop()); }
+window.__sfdbg = { fileFrom, loadScoreFiles, analyzePage };
 window.runAlign = async (scoreUrl, audioUrl) => {
   if (window.__ow !== undefined) globalThis.SF_ONSET_WEIGHT = window.__ow;
   if (window.__sp !== undefined) globalThis.SF_STEP_PEN = window.__sp;
@@ -22,6 +23,8 @@ window.runAlign = async (scoreUrl, audioUrl) => {
   return { timings: res.timings, heapMB: performance.memory ? Math.round(performance.memory.usedJSHeapSize / 1e6) : null, decodeMs, notes: score.notes.length, path: res.path.filter((_, i) => i % 20 === 0), audioStart: res.audioStart, events: res.events, ms: performance.now() - t0, nMeasures: score.measures.length, playOrder: score.playOrder, numbers: score.measures.map(m => m.number) };
 };
 window.runLayout = async (urls) => {
+  if (window.__bl !== undefined) globalThis.SF_BAR_LEAN = window.__bl;
+  if (window.__bc !== undefined) globalThis.SF_BAR_COV = window.__bc;
   const files = await Promise.all(urls.map(fileFrom));
   const pages = await loadScoreFiles(files);
   const an = pages.map(p => analyzePage(p.canvas));

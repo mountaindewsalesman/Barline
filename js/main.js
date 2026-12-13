@@ -84,11 +84,11 @@ $('fAudio').onchange = async e => {
   try {
     status('Decoding audio…');
     stop();
-    audioBuffer = await decodeAudioFile(f);
+    audioBuffer = await decodeAudioFile(f, p => status(`Decoding audio… ${Math.round(p * 100)}%`));
     peaks = waveformPeaks(audioBuffer);
     project.endTime = audioBuffer.duration;
     tl.t0 = 0; tl.pps = Math.max(5, tl.width() / audioBuffer.duration);
-    status(`Audio loaded: ${f.name}`);
+    status(`Audio loaded: ${f.name}${/^video\//.test(f.type) || /\.(mp4|mov|m4v|mkv|webm|avi)$/i.test(f.name) ? ' (audio track from the video)' : ''}`);
     changed();
   } catch (err) { console.error(err); status('Could not decode audio: ' + err.message); }
   e.target.value = '';

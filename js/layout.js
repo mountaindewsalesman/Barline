@@ -10,7 +10,13 @@ export async function loadScoreFiles(files, onProgress = () => {}) {
   const pages = [];
   for (const file of files) {
     if (file.type === 'application/pdf' || /\.pdf$/i.test(file.name)) {
-      const pdf = await pdfjs.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
+      const pdf = await pdfjs.getDocument({
+        data: new Uint8Array(await file.arrayBuffer()),
+        // decoders for scanned PDFs (JBIG2/CCITT, JPEG 2000), colour profiles and non-embedded fonts
+        wasmUrl: new URL('../vendor/pdfjs/wasm/', import.meta.url).href,
+        iccUrl: new URL('../vendor/pdfjs/iccs/', import.meta.url).href,
+        standardFontDataUrl: new URL('../vendor/pdfjs/standard_fonts/', import.meta.url).href,
+      }).promise;
       for (let i = 1; i <= pdf.numPages; i++) {
         onProgress(`Rendering ${file.name} page ${i}/${pdf.numPages}`);
         const page = await pdf.getPage(i);
@@ -21,7 +27,7 @@ export async function loadScoreFiles(files, onProgress = () => {}) {
         const ctx = canvas.getContext('2d');
         ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
         await page.render({ canvasContext: ctx, viewport: vp, canvas }).promise;
-        pages.push({ canvas, name: `${file.name} p${i}` });
+        pages.push({ canvas: deskew(canvas), name: `${file.name} p${i}` });
       }
     } else {
       onProgress(`Loading ${file.name}`);
@@ -31,10 +37,50 @@ export async function loadScoreFiles(files, onProgress = () => {}) {
       const ctx = canvas.getContext('2d');
       ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
       ctx.drawImage(bmp, 0, 0);
-      pages.push({ canvas, name: file.name });
+      pages.push({ canvas: deskew(canvas), name: file.name });
     }
   }
   return pages;
+}
+
+// Scans are usually a little rotated; over a page width that moves a staff line by several pixels,
+// which breaks the horizontal-line and vertical-barline tests. Find the angle at which the
+// horizontal projection of the ink is sharpest (staff lines line up) and rotate the page by it.
+export function estimateSkew(canvas, maxDeg = 2) {
+  const { bin, w, h } = binarize(canvas);
+  const xs = [], ys = [];
+  // sample dark pixels on a sparse column grid (staff lines cover every column)
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x += 3) if (bin[y * w + x]) { xs.push(x - w / 2); ys.push(y); }
+  if (xs.length < 1000) return 0;
+  const prof = new Float64Array(h + 2 * w);
+  const score = deg => {
+    const t = Math.tan(deg * Math.PI / 180); prof.fill(0);
+    for (let i = 0; i < xs.length; i++) prof[Math.round(ys[i] - xs[i] * t) + w]++;
+    let s = 0; for (const v of prof) s += v * v; return s;
+  };
+  let best = 0, bestS = score(0);
+  for (const step of [0.1, 0.02, 0.005]) {
+    const c = best;
+    for (let d = c - step * 5; d <= c + step * 5 + 1e-9; d += step) {
+      if (Math.abs(d) > maxDeg) continue;
+      const sc = score(d); if (sc > bestS) { bestS = sc; best = d; }
+    }
+  }
+  return best;
+}
+
+function deskew(canvas) {
+  const deg = estimateSkew(canvas);
+  if (Math.abs(deg) < 0.02) return canvas; // < 1 px over 2200 px
+  const out = document.createElement('canvas');
+  out.width = canvas.width; out.height = canvas.height;
+  const ctx = out.getContext('2d');
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, out.width, out.height);
+  ctx.translate(out.width / 2, out.height / 2);
+  ctx.rotate(-deg * Math.PI / 180); // ink lies along y = c + x·tan(deg): rotate it back
+  ctx.translate(-out.width / 2, -out.height / 2);
+  ctx.drawImage(canvas, 0, 0);
+  return out;
 }
 
 // Pages sorted by file name order of selection is the user's responsibility; images keep selection order.
@@ -134,8 +180,9 @@ export function analyzePage(canvas, opts = {}) {
     for (let x = 0; x < w; x++) {
       let c = 0;
       for (const ly of st.lines) {
-        const y = Math.round(ly);
-        if (B(x, y) || B(x, Math.max(0, y - 1)) || B(x, Math.min(h - 1, y + 1))) c++;
+        // scanned lines bow and tilt by a few pixels: accept ink within a fifth of a staff space
+        const y = Math.round(ly), tol = Math.max(1, Math.round(st.space * 0.2));
+        for (let d = -tol; d <= tol; d++) { const yy = y + d; if (yy >= 0 && yy < h && B(x, yy)) { c++; break; } }
       }
       cover[x] = c >= 4 ? 1 : 0;
     }
@@ -172,18 +219,58 @@ export function analyzePage(canvas, opts = {}) {
   systems.push(cur);
   if (!(opts.stavesPerSystem > 0)) mergeStrays(systems);
 
+  // A stem through a full-height chord can look like a barline; a barline has no noteheads attached.
+  // Look at the strips just left and right of the candidate, ignoring the staff-line rows: if either
+  // side is mostly ink in some staff, it is a stem.
+  const besideNoteheads = (sts, xa, xe) => {
+    const d0 = 2, d1 = Math.max(d0 + 2, Math.round(space * 0.6));
+    let heads = 0;
+    for (const st of sts) {
+      const tol = Math.max(1, Math.round(st.space * 0.2));
+      const onLine = y => st.lines.some(ly => Math.abs(y - ly) <= tol);
+      for (const [a, b] of [[xa - d1, xa - d0], [xe + d0, xe + d1]]) {
+        let ink = 0, tot = 0;
+        for (let y = Math.round(st.top); y <= Math.round(st.bottom); y++) {
+          if (onLine(y)) continue;
+          for (let x = Math.max(0, a); x <= Math.min(w - 1, b); x++) { tot++; ink += B(x, y); }
+        }
+        if (tot && ink / tot > 0.2) { heads++; break; }
+      }
+    }
+    // in a big score some staff nearly always has a note right by a barline: need a third of them
+    return heads >= Math.max(1, Math.ceil(sts.length / 3));
+  };
+
   // 5. Barlines in each system.
   const result = systems.map(sts => {
     const x0 = Math.min(...sts.map(s => s.x0)), x1 = Math.max(...sts.map(s => s.x1));
     const y0 = sts[0].top, y1 = sts[sts.length - 1].bottom;
     const isBar = new Uint8Array(w);
     const outer = Math.round(space * 0.8);
+    // per staff and column: fraction of the staff height that is dark. Thin barlines in downscaled
+    // scans are anti-aliased to grey and broken in places, and the staff's ends are only known to a
+    // pixel or two, so test darkness (over two columns) between slightly inset ends.
+    const cov = sts.map(st => {
+      const tol = Math.max(1, Math.round(st.space * 0.2)), a = Math.round(st.top) + tol, b = Math.round(st.bottom) - tol;
+      const c = new Float32Array(w);
+      for (let x = Math.max(0, x0 - Math.round(space)); x <= x1; x++) { let n = 0; for (let y = a; y <= b; y++) n += faint(x, y) ? 1 : 0; c[x] = n / (b - a + 1); }
+      return c;
+    });
+    // a scanned barline may lean by a pixel or two between staves
+    const lean = globalThis.SF_BAR_LEAN ?? Math.max(1, Math.round(space * 0.15));
+    // Calibrate on the system's opening line, which is printed like its barlines: crisp engraving
+    // keeps the strict threshold, a faded or broken scan lowers it by as much as that line is broken.
+    let ref = 0;
+    for (let x = Math.max(0, x0 - Math.round(space)); x <= x0 + Math.round(space * 0.5); x++) ref = Math.max(ref, Math.min(...cov.map(c => c[x])));
+    const minCov = globalThis.SF_BAR_COV ?? (ref >= 0.8 ? Math.max(0.8, Math.min(0.95, ref - 0.07)) : 0.95);
     for (let x = x0; x <= x1; x++) {
       let ok = true;
-      for (const st of sts) {
-        let c = 0; const a = Math.round(st.top), b = Math.round(st.bottom);
-        for (let y = a; y <= b; y++) c += B(x, y);
-        if (c < (b - a + 1) * 0.95) { ok = false; break; }
+      for (const c of cov) {
+        let m = 0; for (let d = -lean; d <= lean; d++) if (x + d >= x0 && x + d <= x1) m = Math.max(m, c[x + d]);
+        if (m < minCov) { ok = false; break; }
+      }
+      if (ok && cov.length) { // the column itself must be part of the line in at least one staff
+        let m = 0; for (const c of cov) m = Math.max(m, c[x]); if (m < minCov) ok = false;
       }
       if (!ok) continue;
       // barlines do not stick out of the system (stems usually do, at one end)
@@ -197,10 +284,7 @@ export function analyzePage(canvas, opts = {}) {
     for (let x = x0; x <= x1; x++) {
       if (!isBar[x]) continue;
       let e = x; while (e + 1 <= x1 && isBar[e + 1]) e++;
-      if (e - x + 1 <= space * 0.8) {
-        // reject if surrounded by dense ink in the middle of the staff (note heads / chords)
-        cands.push((x + e) / 2);
-      }
+      if (e - x + 1 <= space * 0.8 && !besideNoteheads(sts, x, e)) cands.push((x + e) / 2);
       x = e;
     }
     // merge double / repeat barlines; drop the system's opening line

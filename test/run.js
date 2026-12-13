@@ -41,6 +41,8 @@ function report(r, truth) {
   if (process.env.TP) await p.addInitScript(`window.__tp = ${process.env.TP}`);
   if (process.env.TW) await p.addInitScript(`window.__tw = ${process.env.TW}`);
   if (process.env.RF) await p.addInitScript(`window.__rf = ${process.env.RF}`);
+  if (process.env.BL) await p.addInitScript(`window.__bl = ${process.env.BL}`);
+  if (process.env.BC) await p.addInitScript(`window.__bc = ${process.env.BC}`);
   await p.goto('http://localhost:8765/test/harness.html'); await p.waitForFunction('window.ready');
   const [cmd, ...args] = process.argv.slice(2);
   try {

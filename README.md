@@ -14,10 +14,13 @@ audio ─────────────────► chroma + onsets ─
 
 ## Workflow
 
-1. **Score**: load a PDF or page images (scans work; ~150–300 dpi is ideal). Staves, systems and barlines are
-   detected automatically. Check the blue system boxes and green barlines on the page view. Fix them with the
+1. **Score**: load a PDF or page images. Engraved PDFs and scans both work, including IMSLP-style
+   black-and-white scans (JBIG2/CCITT); scanned pages are straightened automatically. Staves, systems and
+   barlines are detected automatically. Check the blue system boxes and green barlines on the page view. Fix them with the
    tools: drag barlines and system edges, *Add barline*, *Remove barline*, *Draw system*, *Delete system*.
    If a system's staves are not grouped correctly, set *Staves / system* and re-detect.
+   **Audio**: an audio file (WAV, FLAC, MP3, AAC/M4A, Ogg…) or a video (MP4, MOV, MKV, WebM): only its
+   soundtrack is read, so large concert videos are fine.
 2. **Timing**. Choose one of these:
    * **Auto-align** (recommended): also load a **MusicXML** (or MIDI) of the piece, then click *Auto-align to audio*.
      If the barline count differs from the MusicXML, *Fit measures to MusicXML* re-splits each system using the
@@ -37,6 +40,9 @@ audio ─────────────────► chroma + onsets ─
    * Cursor: bar, measure box, both or none; colours; crop padding.
 4. **Export**: renders every frame offline (faster than real time) and muxes the original audio into an MP4
    (H.264 + AAC/Opus, or VP9/WebM where H.264 encoding is unavailable). Needs Chrome, Edge or Safari (WebCodecs).
+
+The video shows the **original page images**, cropped and moved: nothing is re-engraved, so the edition
+looks exactly as printed, and the MusicXML is used only for timing.
 
 *Save project* stores the pages, layout, timings and settings in one JSON file. Audio is not stored; load it again after opening a project.
 

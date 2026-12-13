@@ -6,12 +6,42 @@ export const FPS = FEATURE_SR / FEATURE_HOP;
 const NFFT = 4096;
 const COMPRESS = 20; // log compression of per-frame normalised chroma energy
 
-export async function decodeAudioFile(file) {
-  const buf = await file.arrayBuffer();
+// Decodes an audio file, or the audio track of a video (MP4, MOV, MKV, WebM…). mediabunny reads only
+// the audio packets from the file, so a large video never has to be loaded into memory whole; if it
+// cannot handle the file (format, or no WebCodecs audio decoder in this browser) fall back to the
+// browser's own decodeAudioData.
+export async function decodeAudioFile(file, onProgress = () => {}) {
+  try {
+    const buf = await decodeWithMediabunny(file, onProgress);
+    if (buf) return buf;
+  } catch (err) { console.warn('mediabunny could not decode', file.name, err); }
   const ctx = new (window.AudioContext || window.webkitAudioContext)();
-  const audio = await ctx.decodeAudioData(buf);
-  ctx.close();
-  return audio;
+  try { return await ctx.decodeAudioData(await file.arrayBuffer()); } finally { ctx.close(); }
+}
+
+async function decodeWithMediabunny(file, onProgress) {
+  const { Input, BlobSource, ALL_FORMATS, AudioBufferSink } = await import('../vendor/mediabunny/mediabunny.min.mjs');
+  const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
+  const track = await input.getPrimaryAudioTrack();
+  if (!track) throw new Error('no audio track in ' + file.name);
+  if (!(await track.canDecode())) return null;
+  const duration = await track.computeDuration();
+  const sr = track.sampleRate, nch = Math.min(2, track.numberOfChannels);
+  const total = Math.ceil(duration * sr) + 1;
+  const chans = Array.from({ length: nch }, () => new Float32Array(total));
+  let k = 0;
+  for await (const { buffer, timestamp } of new AudioBufferSink(track).buffers()) {
+    // place by timestamp so the audio keeps its position relative to the start of the file
+    const at = Math.round(Math.max(0, timestamp) * sr);
+    for (let c = 0; c < nch; c++) {
+      const src = buffer.getChannelData(Math.min(c, buffer.numberOfChannels - 1));
+      const n = Math.min(src.length, total - at); if (n > 0) chans[c].set(src.subarray(0, n), at);
+    }
+    if (++k % 200 === 0) onProgress(Math.min(1, timestamp / duration));
+  }
+  const out = new AudioBuffer({ length: total, numberOfChannels: nch, sampleRate: sr });
+  chans.forEach((d, c) => out.copyToChannel(d, c));
+  return out;
 }
 
 export async function monoResampled(audioBuffer, sr = FEATURE_SR) {
