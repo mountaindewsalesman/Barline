@@ -1,0 +1,185 @@
+// Audio decoding, waveform overview and chroma feature extraction.
+
+export const FEATURE_SR = 22050;
+export const FEATURE_HOP = 1024;               // ~21.5 frames per second
+export const FPS = FEATURE_SR / FEATURE_HOP;
+const NFFT = 4096;
+const COMPRESS = 20; // log compression of per-frame normalised chroma energy
+
+export async function decodeAudioFile(file) {
+  const buf = await file.arrayBuffer();
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  const audio = await ctx.decodeAudioData(buf);
+  ctx.close();
+  return audio;
+}
+
+export async function monoResampled(audioBuffer, sr = FEATURE_SR) {
+  const len = Math.ceil(audioBuffer.duration * sr);
+  const off = new OfflineAudioContext(1, len, sr);
+  const src = off.createBufferSource();
+  src.buffer = audioBuffer; src.connect(off.destination); src.start();
+  const out = await off.startRendering();
+  return out.getChannelData(0);
+}
+
+// min/max peaks for drawing the waveform: `perSec` buckets per second
+export function waveformPeaks(audioBuffer, perSec = 100) {
+  const ch = audioBuffer.getChannelData(0);
+  const ch2 = audioBuffer.numberOfChannels > 1 ? audioBuffer.getChannelData(1) : null;
+  const step = Math.max(1, Math.floor(audioBuffer.sampleRate / perSec));
+  const n = Math.ceil(ch.length / step);
+  const peaks = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    let m = 0; const e = Math.min(ch.length, (i + 1) * step);
+    for (let j = i * step; j < e; j++) { const v = Math.abs(ch2 ? (ch[j] + ch2[j]) / 2 : ch[j]); if (v > m) m = v; }
+    peaks[i] = m;
+  }
+  return { peaks, perSec };
+}
+
+// iterative radix-2 complex FFT, in place
+function fft(re, im) {
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) { [re[i], re[j]] = [re[j], re[i]]; [im[i], im[j]] = [im[j], im[i]]; }
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const ang = -2 * Math.PI / len, wr = Math.cos(ang), wi = Math.sin(ang);
+    for (let i = 0; i < n; i += len) {
+      let cr = 1, ci = 0;
+      for (let k = 0; k < len / 2; k++) {
+        const a = i + k, b = a + len / 2;
+        const tr = re[b] * cr - im[b] * ci, ti = re[b] * ci + im[b] * cr;
+        re[b] = re[a] - tr; im[b] = im[a] - ti; re[a] += tr; im[a] += ti;
+        const t = cr * wr - ci * wi; ci = cr * wi + ci * wr; cr = t;
+      }
+    }
+  }
+}
+
+// Returns { chroma: Float32Array(nFrames*12) L2-normalised, energy: Float32Array(nFrames), n }
+// Frame f is centred on sample f * FEATURE_HOP, i.e. on time f / FPS.
+export async function audioChroma(samples, onProgress = () => {}) {
+  const n = Math.max(1, Math.floor(samples.length / FEATURE_HOP) + 1);
+  const win = new Float32Array(NFFT);
+  for (let i = 0; i < NFFT; i++) win[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / NFFT);
+  // bin -> pitch class with a semitone-wide triangular weighting
+  const binPc = [], binW = [];
+  for (let k = 1; k < NFFT / 2; k++) {
+    const f = k * FEATURE_SR / NFFT;
+    if (f < 80 || f > 5000) { binPc.push(-1); binW.push(0); continue; }
+    const p = 69 + 12 * Math.log2(f / 440);
+    const r = Math.round(p);
+    binPc.push(((r % 12) + 12) % 12); binW.push(1 - Math.abs(p - r));
+  }
+  // bin -> semitone band (for onset detection)
+  const binBand = [];
+  for (let k = 1; k < NFFT / 2; k++) {
+    const f = k * FEATURE_SR / NFFT;
+    const p = Math.round(69 + 12 * Math.log2(Math.max(f, 1) / 440));
+    binBand.push(f < 60 || f > 8000 ? -1 : p - BAND0);
+  }
+  const bands = new Float32Array(n * NBANDS);
+  const chroma = new Float32Array(n * 12);
+  const energy = new Float32Array(n);
+  const re = new Float32Array(NFFT), im = new Float32Array(NFFT);
+  for (let f = 0; f < n; f++) {
+    const off = f * FEATURE_HOP - NFFT / 2;
+    let e = 0;
+    for (let i = 0; i < NFFT; i++) { const v = samples[off + i] || 0; re[i] = v * win[i]; im[i] = 0; e += v * v; }
+    energy[f] = Math.sqrt(e / NFFT);
+    fft(re, im);
+    const c = chroma.subarray(f * 12, f * 12 + 12);
+    for (let k = 1; k < NFFT / 2; k++) {
+      const pc = binPc[k - 1]; if (pc < 0) continue;
+      const mag = Math.hypot(re[k], im[k]);
+      c[pc] += binW[k - 1] * mag * mag;
+      const b = binBand[k - 1]; if (b >= 0 && b < NBANDS) bands[f * NBANDS + b] += mag * mag;
+    }
+    if (f % 500 === 0) { onProgress(f / n); await new Promise(r => setTimeout(r)); }
+  }
+  // log compression + normalisation; quiet frames become a neutral vector
+  const ref = percentile(energy, 0.95) || 1;
+  for (let f = 0; f < n; f++) {
+    const c = chroma.subarray(f * 12, f * 12 + 12);
+    if (energy[f] < ref * 0.01) { c.fill(1 / Math.sqrt(12)); continue; }
+    let mx = 0; for (let k = 0; k < 12; k++) mx = Math.max(mx, c[k]);
+    let s = 0; for (let k = 0; k < 12; k++) { c[k] = Math.log1p(COMPRESS * c[k] / mx); s += c[k] * c[k]; }
+    s = Math.sqrt(s) || 1; for (let k = 0; k < 12; k++) c[k] /= s;
+  }
+  return { chroma, energy, n, onset: audioOnsets(bands, n) };
+}
+
+const BAND0 = 24, NBANDS = 96;
+const DECAY = Array.from({ length: 10 }, (_, k) => Math.sqrt(1 - k / 10));
+
+// Decaying locally-normalised onset features per pitch class (in the spirit of DLNCO, Ewert/Müller 2009).
+function audioOnsets(bands, n) {
+  const ref = percentile(bands.filter((_, i) => i % 7 === 0), 0.99) || 1;
+  const raw = new Float32Array(n * 12);
+  for (let f = 1; f < n; f++) {
+    for (let b = 0; b < NBANDS; b++) {
+      const d = Math.log1p(1000 * bands[f * NBANDS + b] / ref) - Math.log1p(1000 * bands[(f - 1) * NBANDS + b] / ref);
+      if (d > 0) raw[f * 12 + (b + BAND0) % 12] += d;
+    }
+  }
+  return decayNormalise(raw, n);
+}
+
+function decayNormalise(raw, n) {
+  // local normalisation by the max onset strength within +-1.5 s
+  const norm = new Float32Array(n);
+  for (let f = 0; f < n; f++) { let s = 0; for (let k = 0; k < 12; k++) s += raw[f * 12 + k] ** 2; norm[f] = Math.sqrt(s); }
+  const W = Math.round(1.5 * FPS), local = new Float32Array(n);
+  for (let f = 0; f < n; f++) { let m = 0; for (let g = Math.max(0, f - W); g <= Math.min(n - 1, f + W); g++) m = Math.max(m, norm[g]); local[f] = m; }
+  const out = new Float32Array(n * 12);
+  for (let f = 0; f < n; f++) {
+    const sc = local[f] > 1e-6 ? 1 / local[f] : 0;
+    for (let k = 0; k < 12; k++) {
+      const v = raw[f * 12 + k] * sc; if (!v) continue;
+      for (let d = 0; d < DECAY.length && f + d < n; d++) out[(f + d) * 12 + k] += v * DECAY[d];
+    }
+  }
+  return out;
+}
+
+// Synthetic chroma from symbolic notes: [{t, dur, pitch, onset}] in seconds
+export function notesChroma(notes, duration) {
+  const n = Math.max(1, Math.ceil(duration * FPS) + 1);
+  const chroma = new Float32Array(n * 12);
+  const harmonics = [[0, 1], [12, 0.5], [19, 0.33], [24, 0.25], [28, 0.2]];
+  for (const nt of notes) {
+    const a = Math.floor(nt.t * FPS), b = Math.max(a + 1, Math.ceil((nt.t + nt.dur) * FPS));
+    for (let f = a; f < b && f < n; f++) {
+      const age = (f - a) / FPS;
+      const amp = nt.onset === false ? 0.6 * Math.exp(-age) : Math.exp(-age * 1.2) * 0.7 + 0.3;
+      for (const [iv, w] of harmonics) chroma[f * 12 + (nt.pitch + iv) % 12] += amp * w;
+    }
+  }
+  for (let f = 0; f < n; f++) {
+    const c = chroma.subarray(f * 12, f * 12 + 12);
+    let s = 0; for (let k = 0; k < 12; k++) s += c[k];
+    if (s < 1e-6) { c.fill(1 / Math.sqrt(12)); continue; }
+    let mx = 0; for (let k = 0; k < 12; k++) mx = Math.max(mx, c[k]);
+    let q = 0; for (let k = 0; k < 12; k++) { c[k] = Math.log1p(COMPRESS * (c[k] / mx) ** 2); q += c[k] * c[k]; }
+    q = Math.sqrt(q); for (let k = 0; k < 12; k++) c[k] /= q;
+  }
+  // onset impulses for the score side
+  const raw = new Float32Array(n * 12);
+  for (const nt of notes) {
+    if (nt.onset === false) continue;
+    const f = Math.round(nt.t * FPS); if (f >= n) continue;
+    raw[f * 12 + nt.pitch % 12] += 1;
+  }
+  for (let i = 0; i < raw.length; i++) raw[i] = Math.sqrt(raw[i]);
+  return { chroma, n, onset: decayNormalise(raw, n) };
+}
+
+export function percentile(arr, p) {
+  const s = Float32Array.from(arr).sort();
+  return s[Math.min(s.length - 1, Math.floor(p * s.length))];
+}

@@ -1,0 +1,26 @@
+<!DOCTYPE html><html><body><script type="module">
+// Headless test harness: window.runAlign(scoreUrl, audioUrl) -> events
+import { loadMusicXMLFile, parseMIDI } from '../js/musicxml.js';
+import { alignScoreToAudio } from '../js/align.js';
+import { loadScoreFiles, analyzePage, buildLayout } from '../js/layout.js';
+async function fileFrom(url) { const r = await fetch(url); if (!r.ok) throw new Error(url + ' ' + r.status); return new File([await r.blob()], url.split('/').pop()); }
+window.runAlign = async (scoreUrl, audioUrl) => {
+  if (window.__ow !== undefined) globalThis.SF_ONSET_WEIGHT = window.__ow;
+  if (window.__sp !== undefined) globalThis.SF_STEP_PEN = window.__sp;
+  const f = await fileFrom(scoreUrl);
+  const score = /\.midi?$/i.test(f.name) ? parseMIDI(await f.arrayBuffer()) : await loadMusicXMLFile(f);
+  const ab = await (await fetch(audioUrl)).arrayBuffer();
+  const ctx = new AudioContext(); const audio = await ctx.decodeAudioData(ab);
+  const t0 = performance.now();
+  const res = await alignScoreToAudio(score, audio, () => {});
+  return { path: res.path.filter((_, i) => i % 20 === 0), audioStart: res.audioStart, events: res.events, ms: performance.now() - t0, nMeasures: score.measures.length, playOrder: score.playOrder, numbers: score.measures.map(m => m.number) };
+};
+window.runLayout = async (urls) => {
+  const files = await Promise.all(urls.map(fileFrom));
+  const pages = await loadScoreFiles(files);
+  const an = pages.map(p => analyzePage(p.canvas));
+  const L = buildLayout(pages, an);
+  return { pages: pages.length, systems: L.systems.map(s => ({ page: s.page, staves: s.staves.length, x0: s.x0, x1: s.x1, y0: Math.round(s.y0), y1: Math.round(s.y1) })), measuresPerSystem: L.systems.map((_, i) => L.measures.filter(m => m.system === i).length) };
+};
+window.ready = true;
+</script></body></html>

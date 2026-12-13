@@ -1,0 +1,49 @@
+// node test/run.js <cmd> args...   (serves repo root + an assets dir on :8765)
+//   align <score> <audio> [truth.json]     layout <page files...>
+const { chromium } = require('playwright');
+const http = require('http'), fs = require('fs'), path = require('path');
+const root = path.resolve(__dirname, '..'), assets = process.env.ASSETS || '/tmp';
+const types = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css' };
+const srv = http.createServer((q, r) => {
+  const u = decodeURIComponent(q.url.split('?')[0]);
+  const f = u.startsWith('/assets/') ? path.join(assets, u.slice(8)) : path.join(root, u);
+  fs.readFile(f, (e, d) => { if (e) { r.writeHead(404); r.end(); return; } r.writeHead(200, { 'Content-Type': types[path.extname(f)] || 'application/octet-stream' }); r.end(d); });
+}).listen(8765);
+// truth: [{measure, t}] or [{number, occurrence, t}] where number = 0-based measure index (ASAP downbeats_score_map)
+function report(r, truth) {
+  const occ = {}, ours = new Map();
+  r.events.forEach(e => { const n = String(e.measure); occ[n] = (occ[n] || 0) + 1; ours.set(n + '#' + occ[n], e.t); });
+  const errs = []; let missing = 0;
+  truth.forEach((g, i) => {
+    let t;
+    if (g.number !== undefined) t = ours.get(g.number + '#' + g.occurrence);
+    else t = r.events[i] && r.events[i].measure === g.measure ? r.events[i].t : undefined;
+    if (t === undefined) missing++; else errs.push(Math.abs(t - g.t));
+  });
+  const n = errs.length; errs.sort((a, b) => a - b);
+  const pc = x => (100 * errs.filter(e => e < x).length / n).toFixed(0) + '%';
+  const res = { n, missing, mean: errs.reduce((a, b) => a + b, 0) / n, median: errs[n >> 1], p90: errs[Math.floor(n * 0.9)], max: errs[n - 1], lt250: pc(0.25), lt500: pc(0.5), lt1000: pc(1) };
+  console.log(`truth ${truth.length} measures, matched ${n}, unmatched ${missing} | mean ${(res.mean * 1000).toFixed(0)}ms median ${(res.median * 1000).toFixed(0)}ms p90 ${(res.p90 * 1000).toFixed(0)}ms max ${(res.max).toFixed(2)}s | <0.25s ${res.lt250} <0.5s ${res.lt500} <1s ${res.lt1000}`);
+  if (process.env.RESULT) fs.appendFileSync(process.env.RESULT, JSON.stringify({ case: process.argv[4], ...res }) + '\n');
+}
+(async () => {
+  const b = await chromium.launch({ args: ['--autoplay-policy=no-user-gesture-required'] });
+  const p = await b.newPage();
+  p.on('console', m => { if (m.type() === 'error') console.error('[page]', m.text()); });
+  if (process.env.OW) await p.addInitScript(`window.__ow = ${process.env.OW}`);
+  if (process.env.SP) await p.addInitScript(`window.__sp = ${process.env.SP}`);
+  await p.goto('http://localhost:8765/test/harness.html'); await p.waitForFunction('window.ready');
+  const [cmd, ...args] = process.argv.slice(2);
+  try {
+    if (cmd === 'align') {
+      const r = await p.evaluate(([s, a]) => runAlign(s, a), [`/assets/${args[0]}`, `/assets/${args[1]}`]);
+      console.log(`aligned ${r.events.length} measure events (score has ${r.nMeasures} measures) in ${(r.ms / 1000).toFixed(1)}s`);
+      if (args[2]) report(r, JSON.parse(fs.readFileSync(path.join(assets, args[2]))));
+      if (process.env.DUMP) fs.writeFileSync(process.env.DUMP, JSON.stringify(r.events));
+    } else if (cmd === 'layout') {
+      const r = await p.evaluate(u => runLayout(u), args.map(a => `/assets/${a}`));
+      console.log(JSON.stringify(r));
+    }
+  } catch (e) { console.error('FAILED', e.message); }
+  await b.close(); srv.close();
+})();

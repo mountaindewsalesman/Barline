@@ -1,0 +1,225 @@
+// Frame compositor: draws the video frame for time t into a 2D context.
+//
+// project = { pages:[{canvas}], systems:[{page,x0,y0,x1,y1,space}], measures:[{system,x0,x1}],
+//             events:[{measure,t}], endTime, settings }
+
+export const DEFAULT_SETTINGS = {
+  width: 1920, height: 1080, fps: 30,
+  mode: 'lines',            // 'lines' | 'scroll'
+  lines: 'auto',            // 'auto' | number of systems visible at once
+  lineMode: 'staggered',    // 'staggered' (half-page turns) | 'paged' | 'rolling'
+  margin: 0.04,             // fraction of the frame kept free on each side
+  padding: 1.0,             // vertical crop padding around systems (1 = halfway to the neighbour)
+  cursor: 'both',           // 'bar' | 'box' | 'both' | 'none'
+  cursorColor: '#e0245e', cursorWidth: 4,
+  boxColor: 'rgba(255, 200, 0, 0.25)',
+  background: '#ffffff',
+  dimOthers: false,
+  scrollStretch: false,     // scroll mode: stretch measures so the score moves at constant speed
+  scrollSpeed: 220,         // px per second at 1080p when stretching
+  playhead: 0.33,           // scroll mode: playhead position across the frame
+  scrollHeight: 0.55,       // scroll mode: height of the strip relative to the frame
+};
+
+// ---------------------------------------------------------------- timing helpers
+
+export function eventIndexAt(events, t) {
+  let lo = 0, hi = events.length - 1, k = -1;
+  while (lo <= hi) { const mid = (lo + hi) >> 1; if (events[mid].t <= t) { k = mid; lo = mid + 1; } else hi = mid - 1; }
+  return k;
+}
+
+export function eventEnd(project, k) {
+  const ev = project.events;
+  return k + 1 < ev.length ? ev[k + 1].t : Math.max(ev[k].t + 0.5, project.endTime || ev[k].t + 2);
+}
+
+// position in the score at time t: { k, measure, frac }
+export function scorePosition(project, t) {
+  const ev = project.events;
+  if (!ev.length) return null;
+  let k = eventIndexAt(ev, t);
+  if (k < 0) return { k: 0, measure: ev[0].measure, frac: 0, before: true };
+  const a = ev[k].t, b = eventEnd(project, k);
+  return { k, measure: ev[k].measure, frac: Math.min(1, Math.max(0, (t - a) / (b - a))) };
+}
+
+// Consecutive events on the same system form a "visit" (one line shown in the video).
+export function computeVisits(project) {
+  const visits = [];
+  project.events.forEach((e, k) => {
+    const m = project.measures[e.measure]; if (!m) return;
+    const last = visits[visits.length - 1];
+    if (last && last.system === m.system && project.measures[project.events[k - 1].measure].x0 <= m.x0) { last.lastEvent = k; }
+    else visits.push({ system: m.system, firstEvent: k, lastEvent: k });
+  });
+  for (const v of visits) v.start = project.events[v.firstEvent].t;
+  return visits;
+}
+
+export function cropRect(project, si) {
+  const s = project.systems[si];
+  const pad = project.settings.padding;
+  const same = project.systems.filter(o => o.page === s.page && o !== s);
+  const prev = same.filter(o => o.y1 <= s.y0).sort((a, b) => b.y1 - a.y1)[0];
+  const next = same.filter(o => o.y0 >= s.y1).sort((a, b) => a.y0 - b.y0)[0];
+  const sp = s.space || 10;
+  const def = Math.max(sp * 4, (s.y1 - s.y0) * 0.3);
+  const top = prev ? (s.y0 - prev.y1) / 2 : def;
+  const bot = next ? (next.y0 - s.y1) / 2 : def;
+  const page = project.pages[s.page].canvas;
+  const y0 = Math.max(0, s.y0 - Math.min(top, def * 2) * pad), y1 = Math.min(page.height, s.y1 + Math.min(bot, def * 2) * pad);
+  const x0 = Math.max(0, s.x0 - sp * 1.5), x1 = Math.min(page.width, s.x1 + sp * 1.5);
+  return { x0, y0, x1, y1, w: x1 - x0, h: y1 - y0 };
+}
+
+export function autoLines(project) {
+  const S = project.settings;
+  if (S.lines !== 'auto') return Math.max(1, parseInt(S.lines, 10));
+  if (!project.systems.length) return 1;
+  const crops = project.systems.map((_, i) => cropRect(project, i));
+  const aspect = median(crops.map(c => c.h / c.w));
+  const n = Math.floor(((S.height / S.width) * (1 - 2 * S.margin)) / (aspect * (1 - 2 * S.margin)) + 0.15);
+  return Math.min(6, Math.max(1, n));
+}
+
+function median(a) { const s = [...a].sort((x, y) => x - y); return s[Math.floor(s.length / 2)] || 0; }
+function pctl(a, p) { const s = [...a].sort((x, y) => x - y); return s[Math.min(s.length - 1, Math.floor(p * s.length))] || 0; }
+const ease = x => x < 0 ? 0 : x > 1 ? 1 : x * x * (3 - 2 * x);
+
+// ---------------------------------------------------------------- renderer
+
+export class Renderer {
+  constructor(project) { this.project = project; this.invalidate(); }
+
+  invalidate() { this._cache = null; }
+
+  prepare() {
+    if (this._cache) return this._cache;
+    const P = this.project, S = P.settings;
+    const crops = P.systems.map((_, i) => cropRect(P, i));
+    const visits = computeVisits(P);
+    const N = autoLines(P);
+    const W = S.width, H = S.height;
+    const mx = W * S.margin, my = H * S.margin;
+    const slotH = (H - 2 * my) / N;
+    const scale = Math.min((W - 2 * mx) / Math.max(1, pctl(crops.map(c => c.w), 0.95)), slotH / Math.max(1, pctl(crops.map(c => c.h), 0.9)));
+    this._cache = { crops, visits, N, mx, my, slotH, scale };
+    if (S.mode === 'scroll') this._cache.strip = this.buildStrip();
+    return this._cache;
+  }
+
+  render(ctx, t) {
+    const P = this.project, S = P.settings;
+    ctx.save();
+    ctx.fillStyle = S.background; ctx.fillRect(0, 0, S.width, S.height);
+    if (!P.systems.length || !P.events.length) {
+      ctx.fillStyle = '#888'; ctx.font = `${S.height / 30}px sans-serif`; ctx.textAlign = 'center';
+      ctx.fillText(P.systems.length ? 'No timing yet: align, tap or spread measures' : 'Load a score', S.width / 2, S.height / 2);
+      ctx.restore(); return;
+    }
+    this.prepare();
+    if (S.mode === 'scroll') this.renderScroll(ctx, t); else this.renderLines(ctx, t);
+    ctx.restore();
+  }
+
+  drawSystem(ctx, si, dx, dy, scale, alpha = 1) {
+    const P = this.project; const c = this._cache.crops[si];
+    const page = P.pages[P.systems[si].page].canvas;
+    ctx.globalAlpha = alpha;
+    ctx.drawImage(page, c.x0, c.y0, c.w, c.h, dx, dy, c.w * scale, c.h * scale);
+    ctx.globalAlpha = 1;
+  }
+
+  drawCursor(ctx, si, pos, dx, dy, scale) {
+    const P = this.project, S = P.settings; const c = this._cache.crops[si];
+    const sys = P.systems[si], m = P.measures[pos.measure];
+    const sp = sys.space || 10;
+    const X = x => dx + (x - c.x0) * scale, Y = y => dy + (y - c.y0) * scale;
+    if ((S.cursor === 'box' || S.cursor === 'both') && !pos.before) {
+      ctx.fillStyle = S.boxColor;
+      ctx.fillRect(X(m.x0), Y(sys.y0 - sp * 1.5), (m.x1 - m.x0) * scale, (sys.y1 - sys.y0 + sp * 3) * scale);
+    }
+    if (S.cursor === 'bar' || S.cursor === 'both') {
+      const x = X(m.x0 + (m.x1 - m.x0) * pos.frac);
+      ctx.fillStyle = S.cursorColor;
+      ctx.fillRect(x - S.cursorWidth / 2, Y(sys.y0 - sp * 2), S.cursorWidth, (sys.y1 - sys.y0 + sp * 4) * scale);
+    }
+  }
+
+  renderLines(ctx, t) {
+    const P = this.project, S = P.settings;
+    const { visits, N, mx, my, slotH, scale, crops } = this._cache;
+    const pos = scorePosition(P, t);
+    let c = visits.findIndex(v => pos.k >= v.firstEvent && pos.k <= v.lastEvent);
+    if (c < 0) c = 0;
+    const place = (vi, slotY) => {
+      const v = visits[vi]; if (!v) return;
+      const cr = crops[v.system];
+      const s = Math.min(scale, (S.width - 2 * mx) / cr.w, slotH / cr.h);
+      const dx = (S.width - cr.w * s) / 2, dy = slotY + (slotH - cr.h * s) / 2;
+      const active = vi === c;
+      this.drawSystem(ctx, v.system, dx, dy, s, S.dimOthers && !active ? 0.45 : 1);
+      if (active) this.drawCursor(ctx, v.system, pos, dx, dy, s);
+    };
+    if (S.lineMode === 'rolling') {
+      const u = 1 - ease((t - visits[c].start) / 0.45);
+      ctx.save(); ctx.beginPath(); ctx.rect(0, my * 0.5, S.width, S.height - my); ctx.clip();
+      for (let vi = c - 1; vi < c + N; vi++) if (vi >= 0) place(vi, my + (vi - c + (c > 0 ? u : 0)) * slotH);
+      ctx.restore();
+    } else if (S.lineMode === 'paged') {
+      const base = Math.floor(c / N) * N;
+      for (let j = 0; j < N; j++) place(base + j, my + j * slotH);
+    } else { // staggered: slot j shows the visit v ≡ j (mod N) with c <= v < c+N
+      for (let v = c; v < c + N; v++) place(v, my + (v % N) * slotH);
+    }
+  }
+
+  buildStrip() {
+    const P = this.project, S = P.settings;
+    const crops = P.systems.map((_, i) => cropRect(P, i));
+    const H = S.height * S.scrollHeight;
+    const ratio = median(P.systems.map((s, i) => (s.y1 - s.y0) / crops[i].h));
+    const staffSpan = H * ratio; // every system's staff area is scaled to this height
+    const speed = S.scrollSpeed * S.height / 1080;
+    const segs = []; let x = 0;
+    P.events.forEach((e, k) => {
+      const m = P.measures[e.measure]; if (!m) return;
+      const sys = P.systems[m.system];
+      const s = staffSpan / (sys.y1 - sys.y0);
+      const w = S.scrollStretch ? Math.max(4, (eventEnd(P, k) - e.t) * speed) : (m.x1 - m.x0) * s;
+      segs.push({ k, measure: e.measure, x, w, s, system: m.system });
+      x += w;
+    });
+    return { segs, total: x, staffSpan };
+  }
+
+  renderScroll(ctx, t) {
+    const P = this.project, S = P.settings;
+    const { strip, crops } = this._cache;
+    const pos = scorePosition(P, t);
+    const seg = strip.segs.find(s => s.k === pos.k) || strip.segs[0];
+    const cursorX = seg.x + seg.w * pos.frac;
+    const off = S.width * S.playhead - cursorX;
+    const cy = S.height / 2;
+    for (const g of strip.segs) {
+      const dx = g.x + off;
+      if (dx > S.width || dx + g.w < 0) continue;
+      const m = P.measures[g.measure], sys = P.systems[g.system], c = crops[g.system];
+      const page = P.pages[sys.page].canvas;
+      const sysMid = (sys.y0 + sys.y1) / 2;
+      const dy = cy - (sysMid - c.y0) * g.s;
+      ctx.drawImage(page, m.x0, c.y0, m.x1 - m.x0, c.h, dx, dy, g.w, c.h * g.s);
+      if (g.k === pos.k && (S.cursor === 'box' || S.cursor === 'both') && !pos.before) {
+        const sp = (sys.space || 10) * g.s;
+        ctx.fillStyle = S.boxColor;
+        ctx.fillRect(dx, cy - strip.staffSpan / 2 - sp * 1.5, g.w, strip.staffSpan + sp * 3);
+      }
+    }
+    if (S.cursor === 'bar' || S.cursor === 'both') {
+      const sp = (P.systems[seg.system].space || 10) * seg.s;
+      ctx.fillStyle = S.cursorColor;
+      ctx.fillRect(S.width * S.playhead - S.cursorWidth / 2, cy - strip.staffSpan / 2 - sp * 2, S.cursorWidth, strip.staffSpan + sp * 4);
+    }
+  }
+}

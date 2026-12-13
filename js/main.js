@@ -1,0 +1,605 @@
+import { loadScoreFiles, analyzePage, buildLayout, fitMeasuresToScore } from './layout.js';
+import { loadMusicXMLFile, parseMIDI } from './musicxml.js';
+import { decodeAudioFile, waveformPeaks } from './audio.js';
+import { alignScoreToAudio } from './align.js';
+import { Renderer, DEFAULT_SETTINGS, scorePosition, eventIndexAt, computeVisits, autoLines } from './render.js';
+import { exportVideo } from './export.js';
+
+const $ = id => document.getElementById(id);
+
+// ------------------------------------------------------------------ state
+export const project = { pages: [], systems: [], measures: [], events: [], endTime: 0, settings: { ...DEFAULT_SETTINGS } };
+let score = null;            // symbolic score from MusicXML / MIDI
+let audioBuffer = null, peaks = null;
+const renderer = new Renderer(project);
+let curTime = 0, playing = false, selEvent = -1, curPage = 0;
+window.scoreFollow = { project, get score() { return score; }, renderer, seek: t => seek(t) }; // for debugging / automation
+
+function status(msg) { $('status').textContent = msg; }
+const fmt = t => { t = Math.max(0, t); const m = Math.floor(t / 60); return `${m}:${(t - m * 60).toFixed(2).padStart(5, '0')}`; };
+const label = i => (score && score.measures[i] && project.measures.length === score.measures.length) ? score.measures[i].number : String(i + 1);
+const duration = () => project.endTime || (audioBuffer ? audioBuffer.duration : (project.events.length ? project.events[project.events.length - 1].t + 2 : 10));
+
+// ------------------------------------------------------------------ undo
+const undoStack = [], redoStack = [];
+const snapshot = () => JSON.stringify({ s: project.systems, m: project.measures, e: project.events });
+function pushUndo() { undoStack.push(snapshot()); if (undoStack.length > 200) undoStack.shift(); redoStack.length = 0; }
+function restore(snap) { const o = JSON.parse(snap); project.systems = o.s; project.measures = o.m; project.events = o.e; changed(); }
+function undo() { if (!undoStack.length) return; redoStack.push(snapshot()); restore(undoStack.pop()); }
+function redo() { if (!redoStack.length) return; undoStack.push(snapshot()); restore(redoStack.pop()); }
+
+// Re-sorts systems (page, y) and measures (system, x) after edits; remaps event measure indices.
+// Items flagged `_del` are dropped (events pointing at them are dropped as well).
+function reindex() {
+  const sysOrder = project.systems.map((s, i) => ({ s, i })).filter(o => !o.s._del).sort((a, b) => a.s.page - b.s.page || a.s.y0 - b.s.y0);
+  const sysMap = new Map(sysOrder.map((o, k) => [o.i, k]));
+  const ms = project.measures.map((m, i) => ({ m, i })).filter(o => !o.m._del && sysMap.has(o.m.system));
+  ms.forEach(o => { o.m.system = sysMap.get(o.m.system); });
+  ms.sort((a, b) => a.m.system - b.m.system || a.m.x0 - b.m.x0);
+  const mMap = new Map(ms.map((o, k) => [o.i, k]));
+  project.systems = sysOrder.map(o => o.s);
+  project.measures = ms.map(o => o.m);
+  project.events = project.events.filter(e => mMap.has(e.measure)).map(e => ({ ...e, measure: mMap.get(e.measure) }));
+}
+
+function changed() {
+  project.events.sort((a, b) => a.t - b.t);
+  if (selEvent >= project.events.length) selEvent = -1;
+  renderer.invalidate();
+  updateStats(); drawPage(); drawTimeline(); drawPreview(); updateInspector();
+}
+
+function updateStats() {
+  const P = project;
+  let txt = P.pages.length ? `${P.pages.length} page(s) · ${P.systems.length} systems · ${P.measures.length} measures` : 'No score loaded.';
+  let warn = false;
+  if (score) {
+    txt += `<br>Symbolic score (${score.source}): ${score.measures.length} measures, ${score.playOrder.length} played with repeats`;
+    if (P.measures.length && score.measures.length !== P.measures.length) { txt += `<br>⚠ measure counts differ: fix barlines or use “Fit measures to MusicXML”.`; warn = true; }
+  }
+  if (P.systems.length) txt += `<br>Video shows ${P.settings.mode === 'scroll' ? 'a scrolling strip' : autoLines(P) + ' line(s) at a time'}.`;
+  $('layoutStat').innerHTML = txt; $('layoutStat').classList.toggle('warn', warn);
+  const nVis = P.events.length ? computeVisits(P).length : 0;
+  $('timingStat').innerHTML = `${P.events.length} timing markers · ${nVis} line changes` + (audioBuffer ? `<br>Audio ${fmt(audioBuffer.duration)}` : '<br>No audio loaded');
+  $('bAlign').disabled = !(score && audioBuffer && P.measures.length);
+}
+
+// ------------------------------------------------------------------ file loading
+$('fScore').onchange = async e => {
+  const files = [...e.target.files].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+  if (!files.length) return;
+  try {
+    status('Loading score…');
+    project.pages = await loadScoreFiles(files, status);
+    curPage = 0; project.systems = []; project.measures = []; project.events = [];
+    undoStack.length = 0;
+    fitPageZoom();
+    await detect();
+  } catch (err) { console.error(err); status('Error: ' + err.message); }
+  e.target.value = '';
+};
+
+$('fAudio').onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  try {
+    status('Decoding audio…');
+    stop();
+    audioBuffer = await decodeAudioFile(f);
+    peaks = waveformPeaks(audioBuffer);
+    project.endTime = audioBuffer.duration;
+    tl.t0 = 0; tl.pps = Math.max(5, tl.width() / audioBuffer.duration);
+    status(`Audio loaded: ${f.name}`);
+    changed();
+  } catch (err) { console.error(err); status('Could not decode audio: ' + err.message); }
+  e.target.value = '';
+};
+
+$('fSym').onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  try {
+    score = /\.midi?$/i.test(f.name) ? parseMIDI(await f.arrayBuffer()) : await loadMusicXMLFile(f);
+    status(`Loaded ${f.name}: ${score.measures.length} measures, ${score.notes.length} notes`);
+    changed();
+  } catch (err) { console.error(err); status('Could not read file: ' + err.message); }
+  e.target.value = '';
+};
+
+async function detect() {
+  if (!project.pages.length) return;
+  if (project.events.length && !confirm('Re-detecting the layout replaces all systems and measures, and drops timing markers that no longer fit. Continue?')) return;
+  pushUndo();
+  const analyses = [];
+  for (let i = 0; i < project.pages.length; i++) {
+    status(`Analysing page ${i + 1}/${project.pages.length}…`);
+    await new Promise(r => setTimeout(r));
+    analyses.push(analyzePage(project.pages[i].canvas, { stavesPerSystem: parseInt($('sStaves').value, 10) }));
+  }
+  const { systems, measures } = buildLayout(project.pages, analyses);
+  project.systems = systems; project.measures = measures;
+  project.events = project.events.filter(ev => ev.measure < measures.length);
+  status(`Detected ${systems.length} systems and ${measures.length} measures. Check them on the page and fix if needed.`);
+  changed();
+}
+$('bDetect').onclick = detect;
+
+$('bFit').onclick = () => {
+  if (!score) return status('Load a MusicXML file first.');
+  if (score.source !== 'musicxml') return status('System breaks are only known from MusicXML.');
+  pushUndo();
+  const r = fitMeasuresToScore(project, score);
+  status(r.ok ? 'Measures fitted to the MusicXML system breaks.' : r.msg);
+  changed();
+};
+
+// ------------------------------------------------------------------ timing
+$('bAlign').onclick = async () => {
+  try {
+    $('bAlign').disabled = true;
+    const t0 = performance.now();
+    const res = await alignScoreToAudio(score, audioBuffer, status);
+    pushUndo();
+    project.events = res.events.filter(e => e.measure < project.measures.length);
+    project.endTime = Math.min(audioBuffer.duration, res.audioEnd + 1);
+    status(`Aligned ${project.events.length} measures in ${((performance.now() - t0) / 1000).toFixed(1)} s. Play it back and drag markers to fix mistakes.`);
+    changed();
+  } catch (err) { console.error(err); status('Alignment failed: ' + err.message); }
+  $('bAlign').disabled = false;
+};
+
+$('bSpread').onclick = () => {
+  if (!project.measures.length) return;
+  pushUndo();
+  const order = score && score.measures.length === project.measures.length ? score.playOrder : project.measures.map((_, i) => i);
+  const weight = i => score && score.measures.length === project.measures.length ? score.measures[i].durQ : project.measures[i].x1 - project.measures[i].x0;
+  const total = order.reduce((a, i) => a + weight(i), 0);
+  const end = duration();
+  let t = 0;
+  project.events = order.map(i => { const e = { measure: i, t }; t += weight(i) / total * end; return e; });
+  changed();
+};
+
+$('bClearAfter').onclick = () => { pushUndo(); project.events = project.events.filter(e => e.t < curTime); changed(); };
+
+function nextMeasureFor(k) {
+  if (k < 0) return 0;
+  if (score && score.measures.length === project.measures.length) {
+    const ok = project.events.slice(0, k + 1).every((e, i) => score.playOrder[i] === e.measure);
+    if (ok && k + 1 < score.playOrder.length) return score.playOrder[k + 1];
+  }
+  return Math.min(project.measures.length - 1, project.events[k].measure + 1);
+}
+
+function tap(systemTap) {
+  if (!project.measures.length) return;
+  const t = curTime;
+  const k = eventIndexAt(project.events, t);
+  pushUndo();
+  if (!systemTap) {
+    project.events.push({ measure: nextMeasureFor(k), t });
+  } else {
+    // start of the next system; fill the rest of the previous system evenly
+    const prev = k >= 0 ? project.events[k] : null;
+    const curSys = prev ? project.measures[prev.measure].system : -1;
+    const first = project.measures.findIndex(m => m.system === curSys + 1);
+    if (first < 0) return;
+    if (prev) {
+      const rest = project.measures.map((m, i) => ({ m, i })).filter(o => o.m.system === curSys && o.i > prev.measure);
+      const all = [project.measures[prev.measure], ...rest.map(o => o.m)];
+      const total = all.reduce((a, m) => a + m.x1 - m.x0, 0);
+      let tt = prev.t + (all[0].x1 - all[0].x0) / total * (t - prev.t);
+      for (const o of rest) { project.events.push({ measure: o.i, t: tt }); tt += (o.m.x1 - o.m.x0) / total * (t - prev.t); }
+    }
+    project.events.push({ measure: first, t });
+  }
+  changed();
+}
+
+// ------------------------------------------------------------------ event inspector
+function updateInspector() {
+  const has = selEvent >= 0 && selEvent < project.events.length;
+  $('evInspector').classList.toggle('hidden', !has);
+  if (!has) return;
+  const e = project.events[selEvent];
+  $('evIdx').textContent = `${selEvent + 1} of ${project.events.length}`;
+  if (document.activeElement !== $('evMeasure')) $('evMeasure').value = e.measure + 1;
+  if (document.activeElement !== $('evTime')) $('evTime').value = e.t.toFixed(3);
+}
+$('evMeasure').onchange = () => {
+  const v = parseInt($('evMeasure').value, 10) - 1;
+  if (selEvent < 0 || isNaN(v) || v < 0 || v >= project.measures.length) return;
+  pushUndo(); project.events[selEvent].measure = v; changed();
+};
+$('evTime').onchange = () => {
+  const v = parseFloat($('evTime').value); if (selEvent < 0 || isNaN(v)) return;
+  pushUndo(); const e = project.events[selEvent]; e.t = v; changed(); selEvent = project.events.indexOf(e); changed();
+};
+
+// ------------------------------------------------------------------ settings
+const S = project.settings;
+function bindSettings() {
+  const map = [
+    ['sFps', 'fps', Number], ['sMode', 'mode'], ['sLines', 'lines'], ['sLineMode', 'lineMode'], ['sDim', 'dimOthers', null, 'checked'],
+    ['sStretch', 'scrollStretch', null, 'checked'], ['sSpeed', 'scrollSpeed', Number], ['sPlayhead', 'playhead', Number], ['sStripH', 'scrollHeight', Number],
+    ['sPad', 'padding', Number], ['sCursor', 'cursor'], ['sCurColor', 'cursorColor'], ['sBg', 'background'],
+  ];
+  for (const [id, key, conv, prop = 'value'] of map) {
+    $(id)[prop] = S[key];
+    $(id).oninput = $(id).onchange = () => { const v = $(id)[prop]; S[key] = conv ? conv(v) : v; settingsChanged(); };
+  }
+  $('sBoxColor').value = rgbaToHex(S.boxColor);
+  $('sBoxColor').oninput = () => { S.boxColor = hexToRgba($('sBoxColor').value, 0.28); settingsChanged(); };
+  const preset = `${S.width}x${S.height}`;
+  $('sPreset').value = [...$('sPreset').options].some(o => o.value === preset) ? preset : 'custom';
+  $('sW').value = S.width; $('sH').value = S.height;
+  $('customSize').classList.toggle('hidden', $('sPreset').value !== 'custom');
+  $('sPreset').onchange = () => {
+    const v = $('sPreset').value;
+    $('customSize').classList.toggle('hidden', v !== 'custom');
+    if (v !== 'custom') { const [w, h] = v.split('x').map(Number); S.width = w; S.height = h; $('sW').value = w; $('sH').value = h; }
+    settingsChanged();
+  };
+  $('sW').onchange = $('sH').onchange = () => { S.width = Math.max(64, +$('sW').value); S.height = Math.max(64, +$('sH').value); settingsChanged(); };
+}
+function settingsChanged() {
+  document.querySelector('.lines-only').classList.toggle('hidden', S.mode !== 'lines');
+  document.querySelector('.scroll-only').classList.toggle('hidden', S.mode !== 'scroll');
+  renderer.invalidate(); layoutPreview(); drawPreview(); updateStats();
+}
+const hexToRgba = (h, a) => `rgba(${parseInt(h.slice(1, 3), 16)}, ${parseInt(h.slice(3, 5), 16)}, ${parseInt(h.slice(5, 7), 16)}, ${a})`;
+const rgbaToHex = c => { const m = c.match(/\d+/g); return m ? '#' + m.slice(0, 3).map(v => (+v).toString(16).padStart(2, '0')).join('') : c; };
+
+// ------------------------------------------------------------------ page editor
+const pc = $('pageCanvas'), pctx = pc.getContext('2d');
+let pageScale = 1;
+function fitPageZoom() { drawPage(); }
+function drawPage() {
+  const page = project.pages[curPage];
+  $('pageLabel').textContent = project.pages.length ? ` page ${curPage + 1} / ${project.pages.length} ` : '–';
+  if (!page) { pc.width = pc.height = 0; return; }
+  const avail = $('pageScroll').clientWidth - 16;
+  pageScale = avail / page.canvas.width * parseFloat($('pageZoom').value);
+  const dpr = devicePixelRatio || 1;
+  pc.style.width = page.canvas.width * pageScale + 'px'; pc.style.height = page.canvas.height * pageScale + 'px';
+  pc.width = Math.round(page.canvas.width * pageScale * dpr); pc.height = Math.round(page.canvas.height * pageScale * dpr);
+  const k = pageScale * dpr;
+  pctx.setTransform(k, 0, 0, k, 0, 0);
+  pctx.imageSmoothingQuality = 'high';
+  pctx.drawImage(page.canvas, 0, 0);
+  const pos = project.events.length ? scorePosition(project, curTime) : null;
+  const lw = 1 / pageScale;
+  project.systems.forEach((s, si) => {
+    if (s.page !== curPage) return;
+    pctx.fillStyle = 'rgba(79,140,255,0.06)'; pctx.fillRect(s.x0, s.y0, s.x1 - s.x0, s.y1 - s.y0);
+    pctx.strokeStyle = 'rgba(79,140,255,0.9)'; pctx.lineWidth = 2 * lw; pctx.strokeRect(s.x0, s.y0, s.x1 - s.x0, s.y1 - s.y0);
+    pctx.fillStyle = 'rgba(79,140,255,0.9)'; pctx.font = `${12 * lw}px sans-serif`;
+    pctx.fillText(`S${si + 1}`, s.x0 - 26 * lw, s.y0 + 12 * lw);
+  });
+  project.measures.forEach((m, mi) => {
+    const s = project.systems[m.system]; if (!s || s.page !== curPage) return;
+    if (pos && pos.measure === mi) { pctx.fillStyle = 'rgba(255,200,0,0.3)'; pctx.fillRect(m.x0, s.y0, m.x1 - m.x0, s.y1 - s.y0); }
+    pctx.strokeStyle = 'rgba(0,170,90,0.95)'; pctx.lineWidth = 2 * lw;
+    pctx.beginPath(); pctx.moveTo(m.x0, s.y0 - 6 * lw); pctx.lineTo(m.x0, s.y1 + 6 * lw); pctx.stroke();
+    pctx.fillStyle = 'rgba(0,140,70,1)'; pctx.font = `bold ${11 * lw}px sans-serif`;
+    const nEv = project.events.filter(e => e.measure === mi).length;
+    pctx.fillText(label(mi) + (nEv === 0 && project.events.length ? ' ∅' : nEv > 1 ? ` ×${nEv}` : ''), m.x0 + 3 * lw, s.y0 - 4 * lw);
+  });
+  if (pos) {
+    const m = project.measures[pos.measure], s = m && project.systems[m.system];
+    if (s && s.page === curPage) {
+      const x = m.x0 + (m.x1 - m.x0) * pos.frac;
+      pctx.fillStyle = S.cursorColor; pctx.fillRect(x - 1.5 * lw, s.y0 - 10 * lw, 3 * lw, s.y1 - s.y0 + 20 * lw);
+    }
+  }
+  if (drag && drag.type === 'newsys' && drag.rect) {
+    const r = drag.rect; pctx.strokeStyle = '#e0245e'; pctx.lineWidth = 2 * lw; pctx.strokeRect(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0);
+  }
+}
+$('pageZoom').oninput = drawPage;
+$('bPrevPage').onclick = () => { curPage = Math.max(0, curPage - 1); drawPage(); };
+$('bNextPage').onclick = () => { curPage = Math.min(project.pages.length - 1, curPage + 1); drawPage(); };
+new ResizeObserver(() => drawPage()).observe($('pageScroll'));
+
+const tool = () => document.querySelector('input[name=tool]:checked').value;
+let drag = null;
+function pagePoint(ev) { const r = pc.getBoundingClientRect(); return { x: (ev.clientX - r.left) / pageScale, y: (ev.clientY - r.top) / pageScale }; }
+function systemAt(p, slack = 0) {
+  return project.systems.findIndex(s => s.page === curPage && p.x >= s.x0 - slack && p.x <= s.x1 + slack && p.y >= s.y0 - slack - (s.space || 10) * 2 && p.y <= s.y1 + slack + (s.space || 10) * 2);
+}
+function hitTest(p) {
+  const tol = 7 / pageScale;
+  const si = systemAt(p, tol);
+  if (si < 0) return null;
+  const s = project.systems[si];
+  const ms = project.measures.map((m, i) => ({ m, i })).filter(o => o.m.system === si);
+  for (let k = 1; k < ms.length; k++) if (Math.abs(ms[k].m.x0 - p.x) < tol) return { type: 'bar', si, a: ms[k - 1].i, b: ms[k].i };
+  if (Math.abs(p.y - s.y0) < tol) return { type: 'edge', si, edge: 'y0' };
+  if (Math.abs(p.y - s.y1) < tol) return { type: 'edge', si, edge: 'y1' };
+  if (Math.abs(p.x - s.x0) < tol) return { type: 'edge', si, edge: 'x0' };
+  if (Math.abs(p.x - s.x1) < tol) return { type: 'edge', si, edge: 'x1' };
+  const mo = ms.find(o => p.x >= o.m.x0 && p.x <= o.m.x1);
+  return mo ? { type: 'measure', si, mi: mo.i } : { type: 'system', si };
+}
+pc.addEventListener('mousemove', ev => {
+  const p = pagePoint(ev);
+  if (drag) return pageDrag(p);
+  const h = tool() === 'select' ? hitTest(p) : null;
+  pc.style.cursor = !h ? 'crosshair' : h.type === 'bar' || (h.type === 'edge' && h.edge[0] === 'x') ? 'ew-resize' : h.type === 'edge' ? 'ns-resize' : 'pointer';
+});
+pc.addEventListener('mousedown', ev => {
+  if (!project.pages.length) return;
+  const p = pagePoint(ev); const T = tool();
+  if (T === 'addsys') { drag = { type: 'newsys', start: p, rect: null }; return; }
+  if (T === 'addbar') {
+    const si = systemAt(p); if (si < 0) return;
+    const mi = project.measures.findIndex(m => m.system === si && p.x > m.x0 && p.x < m.x1); if (mi < 0) return;
+    pushUndo();
+    const m = project.measures[mi];
+    project.measures.push({ system: si, x0: p.x, x1: m.x1 }); m.x1 = p.x;
+    reindex(); changed(); return;
+  }
+  if (T === 'delbar') {
+    const h = hitTest(p); if (!h || h.type !== 'bar') return;
+    pushUndo();
+    project.measures[h.a].x1 = project.measures[h.b].x1; project.measures[h.b]._del = true;
+    reindex(); changed(); return;
+  }
+  if (T === 'delsys') {
+    const si = systemAt(p); if (si < 0) return;
+    pushUndo();
+    project.systems[si]._del = true; project.measures.forEach(m => { if (m.system === si) m._del = true; });
+    reindex(); changed(); return;
+  }
+  const h = hitTest(p); if (!h) return;
+  if (h.type === 'bar' || h.type === 'edge') { pushUndo(); drag = h; return; }
+  if (h.type === 'measure') {
+    // seek to this measure (cycle through repeated occurrences)
+    const occ = project.events.map((e, k) => ({ e, k })).filter(o => o.e.measure === h.mi);
+    if (occ.length) { const nxt = occ.find(o => o.e.t > curTime + 0.01) || occ[0]; selEvent = nxt.k; seek(nxt.e.t); }
+  }
+});
+function pageDrag(p) {
+  if (drag.type === 'newsys') {
+    drag.rect = { x0: Math.min(drag.start.x, p.x), y0: Math.min(drag.start.y, p.y), x1: Math.max(drag.start.x, p.x), y1: Math.max(drag.start.y, p.y) };
+    drawPage(); return;
+  }
+  const s = project.systems[drag.si];
+  const ms = project.measures.filter(m => m.system === drag.si);
+  if (drag.type === 'bar') {
+    const a = project.measures[drag.a], b = project.measures[drag.b];
+    const x = Math.min(b.x1 - 4, Math.max(a.x0 + 4, p.x)); a.x1 = x; b.x0 = x;
+  } else if (drag.edge === 'x0') { const x = Math.min(ms[0].x1 - 4, p.x); s.x0 = x; ms[0].x0 = x; }
+  else if (drag.edge === 'x1') { const x = Math.max(ms[ms.length - 1].x0 + 4, p.x); s.x1 = x; ms[ms.length - 1].x1 = x; }
+  else if (drag.edge === 'y0') s.y0 = Math.min(s.y1 - 4, p.y);
+  else s.y1 = Math.max(s.y0 + 4, p.y);
+  renderer.invalidate(); drawPage(); drawPreview();
+}
+window.addEventListener('mouseup', () => {
+  if (!drag) return;
+  if (drag.type === 'newsys' && drag.rect && drag.rect.x1 - drag.rect.x0 > 20 && drag.rect.y1 - drag.rect.y0 > 10) {
+    pushUndo();
+    const r = drag.rect;
+    const sp = project.systems.length ? project.systems[0].space : (r.y1 - r.y0) / 8;
+    project.systems.push({ page: curPage, ...r, staves: [{ top: r.y0, bottom: r.y1 }], space: sp });
+    project.measures.push({ system: project.systems.length - 1, x0: r.x0, x1: r.x1 });
+    reindex();
+    status('System added with one measure: use “Add barline” to split it.');
+  }
+  drag = null; changed();
+});
+
+// ------------------------------------------------------------------ timeline
+const tc = $('timeline'), tctx = tc.getContext('2d');
+const tl = { t0: 0, pps: 40, width: () => tc.clientWidth, drag: null };
+const RULER = 18;
+function tx(t) { return (t - tl.t0) * tl.pps; }
+function tt(x) { return x / tl.pps + tl.t0; }
+function drawTimeline() {
+  const dpr = devicePixelRatio || 1, W = tc.clientWidth, H = tc.clientHeight;
+  if (tc.width !== Math.round(W * dpr) || tc.height !== Math.round(H * dpr)) { tc.width = Math.round(W * dpr); tc.height = Math.round(H * dpr); }
+  const c = tctx; c.setTransform(dpr, 0, 0, dpr, 0, 0);
+  c.fillStyle = '#121419'; c.fillRect(0, 0, W, H);
+  // ruler
+  c.fillStyle = '#1f2229'; c.fillRect(0, 0, W, RULER);
+  const steps = [0.1, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300];
+  const step = steps.find(s => s * tl.pps > 70) || 600;
+  c.fillStyle = '#9aa1b2'; c.font = '10px sans-serif'; c.strokeStyle = '#2c303a'; c.lineWidth = 1;
+  for (let t = Math.floor(tl.t0 / step) * step; tx(t) < W; t += step) {
+    const x = Math.round(tx(t)) + 0.5; c.beginPath(); c.moveTo(x, RULER - 6); c.lineTo(x, H); c.stroke();
+    c.fillText(fmt(t).replace(/\.00$/, ''), x + 3, 12);
+  }
+  // waveform
+  const wy = RULER + (H - RULER - 22) / 2, wh = (H - RULER - 30) / 2;
+  if (peaks) {
+    c.fillStyle = '#3a5f9e';
+    for (let x = 0; x < W; x++) {
+      const a = Math.floor(tt(x) * peaks.perSec), b = Math.max(a + 1, Math.floor(tt(x + 1) * peaks.perSec));
+      let m = 0; for (let i = Math.max(0, a); i < Math.min(peaks.peaks.length, b); i++) m = Math.max(m, peaks.peaks[i]);
+      const h = Math.sqrt(m) * wh; c.fillRect(x, wy - h, 1, h * 2 || 1);
+    }
+  }
+  if (project.endTime) { const x = tx(project.endTime); c.fillStyle = '#0006'; c.fillRect(x, RULER, W - x, H); }
+  // markers
+  const visits = project.events.length ? computeVisits(project) : [];
+  const sysStart = new Set(visits.map(v => v.firstEvent));
+  project.events.forEach((e, k) => {
+    const x = Math.round(tx(e.t)) + 0.5; if (x < -40 || x > W + 40) return;
+    const sel = k === selEvent, sysChange = sysStart.has(k);
+    c.strokeStyle = sel ? '#ffffff' : sysChange ? '#ff9f2e' : '#36c06e'; c.lineWidth = sel ? 2 : sysChange ? 2 : 1;
+    c.beginPath(); c.moveTo(x, RULER); c.lineTo(x, H); c.stroke();
+    if (sysChange || tl.pps * ((project.events[k + 1]?.t ?? e.t + 1) - e.t) > 18 || sel) {
+      c.fillStyle = sel ? '#fff' : sysChange ? '#ff9f2e' : '#36c06e'; c.font = sel || sysChange ? 'bold 10px sans-serif' : '10px sans-serif';
+      c.fillText(label(e.measure), x + 3, H - 6);
+    }
+  });
+  // playhead
+  const px = tx(curTime); c.fillStyle = '#e0245e'; c.fillRect(px - 1, 0, 2, H);
+  $('timeLabel').textContent = fmt(curTime);
+}
+new ResizeObserver(drawTimeline).observe(tc);
+function markerAt(x) {
+  let best = -1, bd = 6;
+  project.events.forEach((e, k) => { const d = Math.abs(tx(e.t) - x); if (d < bd) { bd = d; best = k; } });
+  return best;
+}
+tc.addEventListener('mousedown', ev => {
+  const r = tc.getBoundingClientRect(), x = ev.clientX - r.left, y = ev.clientY - r.top;
+  if (y < RULER) { tl.drag = { type: 'pan', x, t0: tl.t0 }; return; }
+  const k = markerAt(x);
+  if (k >= 0) { selEvent = k; tl.drag = { type: 'marker', k, moved: false }; updateInspector(); drawTimeline(); return; }
+  selEvent = -1; updateInspector();
+  tl.drag = { type: 'seek' }; seek(tt(x));
+});
+window.addEventListener('mousemove', ev => {
+  const r = tc.getBoundingClientRect(), x = ev.clientX - r.left;
+  if (!tl.drag) { tc.style.cursor = (ev.target === tc && markerAt(x) >= 0) ? 'ew-resize' : 'default'; return; }
+  if (tl.drag.type === 'pan') { tl.t0 = Math.max(0, tl.drag.t0 - (x - tl.drag.x) / tl.pps); drawTimeline(); }
+  else if (tl.drag.type === 'seek') seek(tt(x));
+  else if (tl.drag.type === 'marker') {
+    if (!tl.drag.moved) { pushUndo(); tl.drag.moved = true; }
+    const k = tl.drag.k, ev2 = project.events;
+    const lo = k > 0 ? ev2[k - 1].t + 0.01 : 0, hi = k + 1 < ev2.length ? ev2[k + 1].t - 0.01 : Infinity;
+    ev2[k].t = Math.min(hi, Math.max(lo, tt(x)));
+    renderer.invalidate(); drawTimeline(); drawPreview(); updateInspector();
+  }
+});
+window.addEventListener('mouseup', () => { if (tl.drag && tl.drag.type === 'marker' && tl.drag.moved) changed(); tl.drag = null; });
+tc.addEventListener('wheel', ev => {
+  ev.preventDefault();
+  const r = tc.getBoundingClientRect(), x = ev.clientX - r.left;
+  if (ev.shiftKey || Math.abs(ev.deltaX) > Math.abs(ev.deltaY)) { tl.t0 = Math.max(0, tl.t0 + (ev.deltaX || ev.deltaY) / tl.pps); }
+  else { const t = tt(x); tl.pps = Math.min(2000, Math.max(1, tl.pps * Math.exp(-ev.deltaY * 0.002))); tl.t0 = Math.max(0, t - x / tl.pps); }
+  drawTimeline();
+}, { passive: false });
+$('bZoomIn').onclick = () => { const c = tt(tl.width() / 2); tl.pps *= 1.5; tl.t0 = Math.max(0, c - tl.width() / 2 / tl.pps); drawTimeline(); };
+$('bZoomOut').onclick = () => { const c = tt(tl.width() / 2); tl.pps /= 1.5; tl.t0 = Math.max(0, c - tl.width() / 2 / tl.pps); drawTimeline(); };
+$('bZoomFit').onclick = () => { tl.t0 = 0; tl.pps = tl.width() / Math.max(1, duration()); drawTimeline(); };
+
+// ------------------------------------------------------------------ preview + playback
+const pv = $('preview'), pvctx = pv.getContext('2d');
+function layoutPreview() {
+  const wrap = $('previewWrap'); const aw = wrap.clientWidth - 20, ah = wrap.clientHeight - 20;
+  const k = Math.min(aw / S.width, ah / S.height); const dpr = devicePixelRatio || 1;
+  pv.style.width = S.width * k + 'px'; pv.style.height = S.height * k + 'px';
+  pv.width = Math.max(1, Math.round(S.width * k * dpr)); pv.height = Math.max(1, Math.round(S.height * k * dpr));
+}
+function drawPreview() {
+  pvctx.setTransform(pv.width / S.width, 0, 0, pv.height / S.height, 0, 0);
+  pvctx.imageSmoothingQuality = 'high';
+  renderer.render(pvctx, curTime);
+}
+new ResizeObserver(() => { layoutPreview(); drawPreview(); }).observe($('previewWrap'));
+
+let actx = null, src = null, startedAt = 0, clockStart = 0, lastPageSync = -1;
+function seek(t) {
+  curTime = Math.max(0, Math.min(t, duration()));
+  if (playing) { stop(); play(); }
+  followPage(); drawTimeline(); drawPreview(); drawPage();
+}
+function followPage() {
+  const pos = project.events.length ? scorePosition(project, curTime) : null;
+  if (!pos) return;
+  const m = project.measures[pos.measure]; if (!m) return;
+  const pg = project.systems[m.system].page;
+  if (pg !== curPage) { curPage = pg; lastPageSync = -1; }
+  // keep the current system visible in the page pane
+  if (pos.measure !== lastPageSync) {
+    lastPageSync = pos.measure;
+    const s = project.systems[m.system], sc = $('pageScroll');
+    const y = s.y0 * pageScale;
+    if (y < sc.scrollTop || y > sc.scrollTop + sc.clientHeight - (s.y1 - s.y0) * pageScale) sc.scrollTop = y - 40;
+  }
+}
+function play() {
+  if (playing) return;
+  playing = true; $('bPlay').textContent = '❚❚ Pause';
+  if (audioBuffer) {
+    actx = actx || new AudioContext();
+    src = actx.createBufferSource(); src.buffer = audioBuffer; src.connect(actx.destination);
+    src.start(0, curTime); startedAt = actx.currentTime - curTime;
+  } else { clockStart = performance.now() / 1000 - curTime; }
+  requestAnimationFrame(loop);
+}
+function stop() {
+  if (!playing) return;
+  playing = false; $('bPlay').textContent = '▶ Play';
+  if (src) { try { src.stop(); } catch { } src = null; }
+}
+function loop() {
+  if (!playing) return;
+  curTime = audioBuffer ? actx.currentTime - startedAt : performance.now() / 1000 - clockStart;
+  if (curTime >= duration()) { curTime = duration(); stop(); }
+  const W = tl.width();
+  if (tx(curTime) > W * 0.9 || tx(curTime) < 0) tl.t0 = Math.max(0, curTime - W * 0.1 / tl.pps);
+  followPage(); drawTimeline(); drawPreview(); drawPage();
+  requestAnimationFrame(loop);
+}
+$('bPlay').onclick = () => playing ? stop() : play();
+
+window.addEventListener('keydown', ev => {
+  if (ev.target.tagName === 'INPUT' && ev.target.type !== 'range' && ev.target.type !== 'checkbox' && ev.target.type !== 'radio') return;
+  if (ev.target.tagName === 'SELECT') return;
+  const k = ev.key;
+  if (k === ' ') { ev.preventDefault(); playing ? stop() : play(); }
+  else if (k === 'm' || k === 'M') tap(false);
+  else if (k === 's' || k === 'S') tap(true);
+  else if ((k === 'Delete' || k === 'Backspace') && selEvent >= 0) { pushUndo(); project.events.splice(selEvent, 1); selEvent = -1; changed(); }
+  else if ((k === 'ArrowLeft' || k === 'ArrowRight') && selEvent >= 0) {
+    ev.preventDefault(); pushUndo();
+    const e = project.events[selEvent]; e.t = Math.max(0, e.t + (k === 'ArrowLeft' ? -1 : 1) * (ev.shiftKey ? 0.1 : 0.02)); changed(); selEvent = project.events.indexOf(e); changed();
+  }
+  else if ((ev.ctrlKey || ev.metaKey) && (k === 'z' || k === 'Z')) { ev.preventDefault(); ev.shiftKey ? redo() : undo(); }
+  else if ((ev.ctrlKey || ev.metaKey) && (k === 'y' || k === 'Y')) { ev.preventDefault(); redo(); }
+});
+
+// ------------------------------------------------------------------ export
+let abortCtl = null;
+$('bExport').onclick = async () => {
+  if (!project.events.length) return status('Nothing to export yet: add timing first.');
+  stop();
+  abortCtl = new AbortController();
+  $('bExport').disabled = true; $('bCancel').classList.remove('hidden'); $('exportProg').classList.remove('hidden');
+  const t0 = performance.now();
+  try {
+    const end = $('sRange').value === 'test' ? Math.min(duration(), 20) : duration();
+    const { blob, ext, vcodec, acodec } = await exportVideo({
+      renderer, project, audioBuffer, start: 0, end, signal: abortCtl.signal,
+      onProgress: (p, msg) => { $('exportProg').value = p; $('exportStat').textContent = msg; },
+    });
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `score-follow.${ext}`; a.click();
+    $('exportStat').textContent = `Done in ${((performance.now() - t0) / 1000).toFixed(0)} s: ${(blob.size / 1e6).toFixed(1)} MB (${vcodec}${acodec ? ' + ' + acodec : ', no audio'})`;
+  } catch (err) { console.error(err); $('exportStat').textContent = 'Export failed: ' + err.message; }
+  $('bExport').disabled = false; $('bCancel').classList.add('hidden'); $('exportProg').classList.add('hidden');
+};
+$('bCancel').onclick = () => abortCtl && abortCtl.abort();
+
+// ------------------------------------------------------------------ project save / load
+$('bSave').onclick = async () => {
+  const pages = project.pages.map(p => ({ name: p.name, data: p.canvas.toDataURL('image/png') }));
+  const data = { app: 'scorefollow', version: 1, settings: S, systems: project.systems, measures: project.measures, events: project.events, endTime: project.endTime, score, pages };
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: 'application/json' }));
+  a.download = 'project.scorefollow.json'; a.click();
+};
+$('fProject').onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  try {
+    const data = JSON.parse(await f.text());
+    if (data.app !== 'scorefollow') throw new Error('Not a Score Follow project');
+    project.pages = await Promise.all(data.pages.map(async p => {
+      const img = new Image(); img.src = p.data; await img.decode();
+      const canvas = document.createElement('canvas'); canvas.width = img.width; canvas.height = img.height;
+      canvas.getContext('2d').drawImage(img, 0, 0); return { name: p.name, canvas };
+    }));
+    Object.assign(S, data.settings);
+    project.systems = data.systems; project.measures = data.measures; project.events = data.events; project.endTime = data.endTime;
+    score = data.score || null;
+    curPage = 0; undoStack.length = 0;
+    bindSettings(); settingsChanged(); changed();
+    status('Project loaded. Load the audio file again to play and export.');
+  } catch (err) { console.error(err); status('Could not open project: ' + err.message); }
+  e.target.value = '';
+};
+
+// ------------------------------------------------------------------ init
+bindSettings(); settingsChanged(); changed();
+status('Load a score (PDF or images) and an audio recording to begin.');

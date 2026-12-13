@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Score Follow: score-following video maker</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>Score Follow</h1>
+  <div class="files">
+    <label class="btn">Score (PDF / images)<input type="file" id="fScore" accept=".pdf,image/*" multiple hidden></label>
+    <label class="btn">Audio<input type="file" id="fAudio" accept="audio/*,video/*" hidden></label>
+    <label class="btn" title="Optional: MusicXML from OMR (Audiveris) or notation software, or a MIDI file. Needed for automatic alignment.">MusicXML / MIDI<input type="file" id="fSym" accept=".xml,.musicxml,.mxl,.mid,.midi" hidden></label>
+    <span class="sep"></span>
+    <label class="btn">Open project<input type="file" id="fProject" accept=".json,.scorefollow" hidden></label>
+    <button id="bSave">Save project</button>
+    <a class="help" href="README.md" target="_blank">Help</a>
+  </div>
+</header>
+
+<main>
+  <aside id="side">
+    <section>
+      <h2>1 · Layout</h2>
+      <div class="row"><label>Staves / system</label>
+        <select id="sStaves"><option value="0">auto (brackets)</option><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option><option>8</option><option>10</option><option>12</option></select></div>
+      <button id="bDetect">Detect systems &amp; barlines</button>
+      <button id="bFit" title="Use the MusicXML's system breaks and measure counts to fix barlines">Fit measures to MusicXML</button>
+      <div class="tools" id="tools">
+        <label><input type="radio" name="tool" value="select" checked> Select / drag</label>
+        <label><input type="radio" name="tool" value="addbar"> Add barline</label>
+        <label><input type="radio" name="tool" value="delbar"> Remove barline</label>
+        <label><input type="radio" name="tool" value="addsys"> Draw system</label>
+        <label><input type="radio" name="tool" value="delsys"> Delete system</label>
+      </div>
+      <p class="stat" id="layoutStat">No score loaded.</p>
+    </section>
+
+    <section>
+      <h2>2 · Timing</h2>
+      <button id="bAlign" title="Needs audio + MusicXML/MIDI">Auto-align to audio</button>
+      <button id="bSpread" title="Spread measures evenly over the audio as a starting point">Spread evenly</button>
+      <button id="bClearAfter" title="Remove timing markers after the playhead, e.g. before tapping">Clear markers after playhead</button>
+      <div id="evInspector" class="inspector hidden">
+        <div class="row"><label>Marker</label><span id="evIdx"></span></div>
+        <div class="row"><label>Measure #</label><input id="evMeasure" type="number" min="1"></div>
+        <div class="row"><label>Time (s)</label><input id="evTime" type="number" step="0.01"></div>
+      </div>
+      <p class="stat" id="timingStat"></p>
+      <details><summary>Keys</summary>
+        <ul class="keys">
+          <li><b>Space</b> play / pause</li>
+          <li><b>M</b> tap: next measure starts now</li>
+          <li><b>S</b> tap: next <i>system</i> starts now</li>
+          <li><b>Del</b> delete selected marker</li>
+          <li><b>← →</b> nudge marker (Shift = more)</li>
+          <li><b>Ctrl+Z / Ctrl+Y</b> undo / redo</li>
+          <li>Click a measure in the page to seek; drag markers in the timeline; wheel zooms the timeline.</li>
+        </ul>
+      </details>
+    </section>
+
+    <section>
+      <h2>3 · Video</h2>
+      <div class="row"><label>Format</label>
+        <select id="sPreset">
+          <option value="1920x1080">16:9 · 1080p</option><option value="3840x2160">16:9 · 4K</option><option value="1280x720">16:9 · 720p</option>
+          <option value="1080x1920">9:16 · vertical</option><option value="1080x1080">1:1 · square</option><option value="1440x1080">4:3</option>
+          <option value="2560x1080">21:9</option><option value="custom">custom…</option>
+        </select></div>
+      <div class="row hidden" id="customSize"><label>W × H</label><input id="sW" type="number" value="1920"> <input id="sH" type="number" value="1080"></div>
+      <div class="row"><label>FPS</label><select id="sFps"><option>24</option><option>25</option><option selected>30</option><option>50</option><option>60</option></select></div>
+      <div class="row"><label>Style</label><select id="sMode"><option value="lines">Lines (systems)</option><option value="scroll">Horizontal scroll</option></select></div>
+      <div class="lines-only">
+        <div class="row"><label>Lines shown</label><select id="sLines"><option value="auto">auto</option><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option></select></div>
+        <div class="row"><label>Turn style</label><select id="sLineMode"><option value="staggered">staggered (half-page)</option><option value="paged">paged</option><option value="rolling">rolling</option></select></div>
+        <div class="row"><label>Dim other lines</label><input id="sDim" type="checkbox"></div>
+      </div>
+      <div class="scroll-only hidden">
+        <div class="row"><label>Constant speed</label><input id="sStretch" type="checkbox" title="Stretch each measure to its duration so the score scrolls at constant speed"></div>
+        <div class="row"><label>Speed</label><input id="sSpeed" type="range" min="60" max="600" value="220"></div>
+        <div class="row"><label>Playhead</label><input id="sPlayhead" type="range" min="0.1" max="0.9" step="0.01" value="0.33"></div>
+        <div class="row"><label>Strip height</label><input id="sStripH" type="range" min="0.3" max="1" step="0.01" value="0.55"></div>
+      </div>
+      <div class="row"><label>Crop padding</label><input id="sPad" type="range" min="0.2" max="2" step="0.05" value="1"></div>
+      <div class="row"><label>Cursor</label><select id="sCursor"><option value="both">bar + measure box</option><option value="bar">bar</option><option value="box">measure box</option><option value="none">none</option></select></div>
+      <div class="row"><label>Colours</label><input id="sCurColor" type="color" value="#e0245e" title="cursor"> <input id="sBoxColor" type="color" value="#ffc800" title="measure box"> <input id="sBg" type="color" value="#ffffff" title="background"></div>
+    </section>
+
+    <section>
+      <h2>4 · Export</h2>
+      <div class="row"><label>Range</label><select id="sRange"><option value="all">whole piece</option><option value="test">first 20 s (test)</option></select></div>
+      <button id="bExport" class="primary">Export video</button>
+      <button id="bCancel" class="hidden">Cancel</button>
+      <progress id="exportProg" value="0" max="1" class="hidden"></progress>
+      <p class="stat" id="exportStat"></p>
+    </section>
+  </aside>
+
+  <section id="pagePane">
+    <div class="paneBar">
+      <button id="bPrevPage">◀</button><span id="pageLabel">–</span><button id="bNextPage">▶</button>
+      <span class="grow"></span>
+      <label>zoom <input id="pageZoom" type="range" min="0.3" max="2" step="0.05" value="1"></label>
+    </div>
+    <div id="pageScroll"><canvas id="pageCanvas"></canvas></div>
+  </section>
+
+  <section id="previewPane">
+    <div class="paneBar"><b>Preview</b><span class="grow"></span><span id="timeLabel">0:00.00</span></div>
+    <div id="previewWrap"><canvas id="preview"></canvas></div>
+  </section>
+
+  <section id="timelinePane">
+    <div class="paneBar">
+      <button id="bPlay">▶ Play</button>
+      <button id="bZoomIn">＋</button><button id="bZoomOut">－</button><button id="bZoomFit">fit</button>
+      <span class="grow"></span>
+      <span id="status"></span>
+    </div>
+    <canvas id="timeline"></canvas>
+  </section>
+</main>
+
+<script type="module" src="js/main.js"></script>
+</body>
+</html>
