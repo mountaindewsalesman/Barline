@@ -164,6 +164,8 @@ window.scanDebug = async (urls, si) => {
 window.runAlignPdf = async (pdfUrl, audioUrl) => {
   const pages = await loadScoreFiles([await fileFrom(pdfUrl)]);
   const L = buildLayout(pages, pages.map(p => analyzePage(p.canvas, { heads: noteheadBoxes(p.glyphs), segs: p.segs })));
+  // INJECT=transp: staff 1 reads a tone high everywhere, like a B-flat instrument's part read as written
+  if ((window.INJECT || '').includes('transp')) for (const s of L.systems) s.staves[0].transpAuto = 2;
   let score = scoreFromPdfGlyphs(pages, L.systems, L.measures);
   if (!score) throw new Error('no music font in ' + pdfUrl);
   const ab = await (await fetch(audioUrl)).arrayBuffer();
@@ -173,7 +175,7 @@ window.runAlignPdf = async (pdfUrl, audioUrl) => {
   if (!window.NOCHECK) { // transpositions, as the app does
     const { checkWithAudio } = await import('../js/scancheck.js');
     const chk = checkWithAudio({ pages, systems: L.systems, measures: L.measures, events: res.events, chroma: res.chroma, bands: res.bands, build: () => scoreFromPdfGlyphs(pages, L.systems, L.measures, { keepStaff: true }) });
-    console.error('check', JSON.stringify(chk.transp));
+    console.error('check', JSON.stringify(chk.transp), 'staff 1 now', L.systems[0].staves[0].transpAuto ?? 0);
     if (chk.transp.length) { score = scoreFromPdfGlyphs(pages, L.systems, L.measures); res = await alignScoreToAudio(score, audio, () => {}); }
   }
   return { timings: res.timings, events: res.events, ms: performance.now() - t0, notes: score.notes.length, nMeasures: score.measures.length, playOrder: score.playOrder, numbers: score.measures.map(m => m.number) };
