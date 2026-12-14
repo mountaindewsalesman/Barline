@@ -1,6 +1,6 @@
 // Score-to-audio alignment: multiscale dynamic time warping on chroma features.
 
-import { FPS, audioChroma, notesChroma, monoResampled, percentile, refineOnsets } from './audio.js';
+import { FPS, BAND0, NBANDS, audioChroma, notesChroma, notesPitch, audioPitch, NPITCH, monoResampled, percentile, refineOnsets } from './audio.js';
 import { performanceFromScore } from './musicxml.js';
 
 const ONSET_WEIGHT = () => globalThis.SF_ONSET_WEIGHT ?? 0.5;
@@ -17,10 +17,14 @@ const SILENT = 0.03;                                   // silence threshold, rel
 
 // cost between score frame i and audio frame j: cosine distance of chroma + Euclidean distance of onset features
 function makeCost(X, Y) {
-  const w = ONSET_WEIGHT();
+  const w = ONSET_WEIGHT(), wp = globalThis.SF_PITCH_W ?? 0;
   return (i, j) => {
     let dot = 0; for (let k = 0; k < 12; k++) dot += X.c[i * 12 + k] * Y.c[j * 12 + k];
     let c = 1 - dot;
+    if (X.p && Y.p && wp) {
+      let d = 0; const a = i * NPITCH, b = j * NPITCH; for (let k = 0; k < NPITCH; k++) d += X.p[a + k] * Y.p[b + k];
+      c += wp * (1 - d);
+    }
     if (X.o && Y.o) {
       let d = 0; for (let k = 0; k < 12; k++) { const v = X.o[i * 12 + k] - Y.o[j * 12 + k]; d += v * v; }
       c += w * Math.sqrt(d) / 2;
@@ -119,6 +123,33 @@ function warpPerformance(perf, f) {
   };
 }
 
+// Notes read from a scan can be wrong (a misread step, clef or accidental, a smudge taken for a note). After a
+// first alignment each note has a stretch of audio: a note whose pitch (fundamental, octave or twelfth) is far
+// below the loudest semitone of those frames is probably not played, and counts less in the next pass.
+function weighNotes(notes, firstJ, keep, A) {
+  const nR = firstJ.length, lo = globalThis.SF_CLEAN_LO ?? -2.6, hi = globalThis.SF_CLEAN_HI ?? -1.3, wMin = globalThis.SF_CLEAN_MIN ?? 0.15;
+  let nLow = 0;
+  for (const nt of notes) {
+    if (nt.onset === false) continue;
+    const r = Math.min(nR - 1, Math.max(0, Math.round(nt.t * FPS)));
+    const j0 = Math.max(0, Math.round(firstJ[r])), len = Math.max(2, Math.min(5, Math.round(nt.dur * FPS)));
+    let sum = 0, cnt = 0;
+    for (let d = 0; d < len; d++) {
+      const j = j0 + d; if (j >= keep.length) break;
+      const f = keep[j], B = A.bands.subarray(f * NBANDS, f * NBANDS + NBANDS);
+      let mx = 0; for (let b = 0; b < NBANDS; b++) mx = Math.max(mx, B[b]);
+      if (mx <= 0) continue;
+      let e = 0; for (const iv of [0, 12, 19]) { const b = nt.pitch + iv - BAND0; if (b >= 0 && b < NBANDS) e = Math.max(e, B[b]); }
+      sum += Math.log10(Math.max(e, mx * 1e-6) / mx); cnt++;
+    }
+    if (!cnt) continue;
+    const s = sum / cnt;
+    nt.w = Math.max(wMin, Math.min(1, (s - lo) / (hi - lo)));
+    if (nt.w < 0.5) nLow++;
+  }
+  STATS.lowNotes = nLow;
+}
+
 // per score row: the first audio column reached by the path (where that score moment begins)
 function rowStarts(path, n) {
   const r = new Float32Array(n).fill(-1);
@@ -209,6 +240,7 @@ export async function alignScoreToAudio(score, audioBuffer, onProgress = () => {
   let cur = warpPerformance(perf, t => t * stretch);
   const gather = src => { const out = new Float32Array(m * 12); keep.forEach((f, c) => out.set(src.subarray(f * 12, f * 12 + 12), c * 12)); return out; };
   const Y = { c: gather(A.chroma), o: gather(A.onset) };
+  if (globalThis.SF_PITCH_W) { const AP = audioPitch(A.bands, A.energy, A.n); Y.p = new Float32Array(m * NPITCH); keep.forEach((f, c) => Y.p.set(AP.subarray(f * NPITCH, f * NPITCH + NPITCH), c * NPITCH)); }
   lap('scoreFeaturesMs');
   onProgress('Aligning (DTW)…');
   await new Promise(r => setTimeout(r, 20));
@@ -222,10 +254,11 @@ export async function alignScoreToAudio(score, audioBuffer, onProgress = () => {
       const firstJ = rowStarts(path, S.n);
       const W = Math.round(TEMPO_WINDOW() * FPS);
       const sm = smoothMonotone(firstJ, W);
+      if (globalThis.SF_CLEAN) weighNotes(cur.notes, firstJ, keep, A);
       cur = warpPerformance(cur, t => interp(sm, t * FPS) / FPS);
     }
     S = notesChroma(cur.notes, cur.duration);
-    path = alignFeatures({ c: S.chroma, o: S.onset }, S.n, Y, m, holdPenalties(cur, S.n, pen), pen);
+    path = alignFeatures({ c: S.chroma, o: S.onset, p: globalThis.SF_PITCH_W ? notesPitch(cur.notes, cur.duration) : null }, S.n, Y, m, holdPenalties(cur, S.n, pen), pen);
   }
   lap('dtwMs');
 
@@ -272,6 +305,6 @@ export async function alignScoreToAudio(score, audioBuffer, onProgress = () => {
     if (pre / (pre + post + 1e-9) >= 0.6) events[k].end = Math.min(a + 0.1, events[k + 1].t);
   }
   delete T.t0;
-  const timings = { ...T, passes: pass, scoreFrames: S.n, audioFrames: m, dtwCells: STATS.cells, fullMatrixCells: S.n * m, pauses: gaps.length };
+  const timings = { ...T, passes: pass, scoreFrames: S.n, audioFrames: m, dtwCells: STATS.cells, lowNotes: STATS.lowNotes, fullMatrixCells: S.n * m, pauses: gaps.length };
   return { events, path, timings, audioStart: startF / FPS, audioEnd: (last + 1) / FPS, musicEnd, pauses: gaps.map(([a, b]) => [a / FPS, b / FPS]), chroma: A.chroma, bands: A.bands };
 }

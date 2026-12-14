@@ -107,6 +107,8 @@ export function parseMusicXML(text) {
   for (let i = 0; i < nMeasures; i++) measures.push({ index: i, number: String(i + 1), durQ: 0, newSystem: i === 0, newPage: i === 0, repeatStart: false, repeatEnd: 0, endings: null, sounds: [] });
 
   const notes = [];
+  const graces = [];   // grace notes: { onsetQ (of the note they lead to), pitch, idx (place in their run) }
+  const ornNotes = []; // notes an ornament adds: the upper note of a trill
   const tempoEvents = [];
   const fermatas = new Map(); // onsetQ -> durQ (longest), from notes and rests in any part
 
@@ -146,7 +148,7 @@ export function parseMusicXML(text) {
 
   // second pass: notes, layout, repeats
   perPartMeasures.forEach((ms, pi) => {
-    let divisions = 1, transpose = 0;
+    let divisions = 1, transpose = 0, fifths = 0, graceRun = 0;
     ms.forEach((m, i) => {
       const M = measures[i];
       if (pi === 0) {
@@ -159,6 +161,7 @@ export function parseMusicXML(text) {
         if (name === 'attributes') {
           const d = kid(el, 'divisions'); if (d) divisions = parseFloat(d.textContent);
           const tr = kid(el, 'transpose'); if (tr) transpose = num(tr, 'chromatic') + 12 * num(tr, 'octave-change');
+          const ks = kid(el, 'key'); if (ks && kid(ks, 'fifths')) fifths = num(ks, 'fifths');
         } else if (name === 'print' && pi === 0) {
           if (el.getAttribute('new-system') === 'yes') M.newSystem = true;
           if (el.getAttribute('new-page') === 'yes') { M.newPage = true; M.newSystem = true; }
@@ -180,10 +183,25 @@ export function parseMusicXML(text) {
             if (pi === 0) M.sounds.push(Object.fromEntries([...s.attributes].map(a => [a.name, a.value])));
           }
         } else if (name === 'note') {
-          if (kid(el, 'grace')) continue;
+          const p0 = kid(el, 'pitch');
+          if (kid(el, 'grace')) {
+            // played just before the note that follows (or, in a long run like a cadenza, in time of their own)
+            if (p0 && !kid(el, 'chord')) graces.push({ onsetQ: M.startQ + pos, pitch: Math.round(12 * (num(p0, 'octave', 4) + 1) + STEP[kid(p0, 'step').textContent.trim()] + num(p0, 'alter', 0) + transpose), idx: graceRun++ });
+            continue;
+          }
+          graceRun = 0;
           const dur = num(el, 'duration') / divisions;
           if (kid(el, 'chord')) pos -= lastDur;
           const nots = kid(el, 'notations');
+          const orn = nots && kid(nots, 'ornaments');
+          if (orn && kid(orn, 'trill-mark') && p0 && !kid(el, 'chord')) {
+            // a trill sounds its upper neighbour too: the next letter, in the key (or as the trill's accidental says)
+            const st = kid(p0, 'step').textContent.trim(), L = 'CDEFGAB', up = L[(L.indexOf(st) + 1) % 7];
+            const am = kid(orn, 'accidental-mark'), amv = am && { sharp: 1, flat: -1, natural: 0, 'double-sharp': 2, 'flat-flat': -2 }[am.textContent.trim()];
+            const keyAlt = l => (fifths > 0 && 'FCGDAEB'.indexOf(l) < fifths ? 1 : fifths < 0 && 'BEADGCF'.indexOf(l) < -fifths ? -1 : 0);
+            const oct = num(p0, 'octave', 4) + (st === 'B' ? 1 : 0);
+            ornNotes.push({ onsetQ: M.startQ + pos, durQ: dur, pitch: Math.round(12 * (oct + 1) + STEP[up] + (amv ?? keyAlt(up)) + transpose), tied: false });
+          }
           if (nots && kid(nots, 'fermata')) { const q0 = M.startQ + pos; fermatas.set(q0, Math.max(fermatas.get(q0) || 0, dur)); }
           const p = kid(el, 'pitch');
           if (p && !kid(el, 'rest')) {
@@ -215,7 +233,8 @@ export function parseMusicXML(text) {
   notes.sort((a, b) => a.onsetQ - b.onsetQ || a.pitch - b.pitch);
   tempoEvents.sort((a, b) => a.q - b.q);
   const tempo = tempoEvents.length ? tempoEvents[0].bpm : 100;
-  return finish({ measures, notes, tempo, tempoMap: tempoEvents.length ? tempoEvents : [{ q: 0, bpm: tempo }], totalQ, source: 'musicxml',
+  graces.sort((a, b) => a.onsetQ - b.onsetQ || a.idx - b.idx);
+  return finish({ measures, notes, graces, ornNotes, tempo, tempoMap: tempoEvents.length ? tempoEvents : [{ q: 0, bpm: tempo }], totalQ, source: 'musicxml',
     fermatas: [...fermatas].map(([onsetQ, durQ]) => ({ onsetQ, durQ })).sort((a, b) => a.onsetQ - b.onsetQ) });
 }
 
@@ -288,20 +307,44 @@ export function performanceFromScore(score) {
     while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (score.measures[mid].startQ <= nt.onsetQ + 1e-9) lo = mid; else hi = mid - 1; }
     byMeasure[lo].push(nt);
   }
+  // ornament notes (trills' upper notes) sound with the written ones
+  const measureOf = q => { let lo = 0, hi = score.measures.length - 1; while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (score.measures[mid].startQ <= q + 1e-9) lo = mid; else hi = mid - 1; } return lo; };
+  for (const nt of score.ornNotes || []) byMeasure[measureOf(nt.onsetQ)].push(nt);
+  // grace notes, per measure and position: runs of up to SHORT notes take time from before their note; longer
+  // runs (cadenzas, flourishes) get time of their own, GRACE_S seconds a note, inserted before the note they lead to
+  const SHORT = 2, GRACE_S = 0.08;
+  const runs = score.measures.map(() => new Map());
+  for (const g of score.graces || []) {
+    const r = runs[measureOf(g.onsetQ)], k = Math.round(g.onsetQ * 1e4);
+    if (!r.has(k)) r.set(k, { q: g.onsetQ, notes: [] });
+    r.get(k).notes.push(g);
+  }
   const notes = [], measureStarts = [], fermatas = [];
   let t = 0;
   for (const mi of score.playOrder) {
     const m = score.measures[mi];
     const s0 = q2s(m.startQ), s1 = q2s(m.startQ + m.durQ);
+    const ins = [...runs[mi].values()].map(r => {
+      const n = Math.max(...r.notes.map(g => g.idx)) + 1;
+      return { q: r.q, n, extra: n > SHORT ? n * GRACE_S : 0, notes: r.notes };
+    }).sort((a, b) => a.q - b.q);
+    // seconds inserted inside the measure up to position q (a run at the downbeat goes before the barline)
+    const shift = q => { let x = 0; for (const r of ins) if (r.q > m.startQ + 1e-9 && r.q <= q + 1e-9) x += r.extra; return x; };
+    t += ins.filter(r => r.q <= m.startQ + 1e-9).reduce((a, r) => a + r.extra, 0);
+    const at = q => t + q2s(q) - s0 + shift(q);   // performance time of score position q in this measure
+    for (const r of ins) {
+      const step = r.extra ? GRACE_S : 0.06, t1 = at(r.q);
+      for (const g of r.notes) notes.push({ t: Math.max(0, t1 - (r.n - g.idx) * step), dur: step * 1.5, pitch: g.pitch, onset: true });
+    }
     measureStarts.push({ measure: mi, t });
     for (const f of score.fermatas || []) {
-      if (f.onsetQ >= m.startQ - 1e-9 && f.onsetQ < m.startQ + m.durQ - 1e-9) fermatas.push({ t: t + q2s(f.onsetQ) - s0, end: t + q2s(f.onsetQ + f.durQ) - s0 });
+      if (f.onsetQ >= m.startQ - 1e-9 && f.onsetQ < m.startQ + m.durQ - 1e-9) fermatas.push({ t: at(f.onsetQ), end: at(f.onsetQ + f.durQ - 1e-6) });
     }
     for (const nt of byMeasure[mi]) {
-      const a = q2s(nt.onsetQ), b = q2s(nt.onsetQ + nt.durQ);
-      notes.push({ t: t + a - s0, dur: b - a, pitch: nt.pitch, onset: !nt.tied });
+      const a = at(nt.onsetQ), b = at(nt.onsetQ + nt.durQ - 1e-6);
+      notes.push({ t: a, dur: b - a, pitch: nt.pitch, onset: !nt.tied });
     }
-    t += s1 - s0;
+    t += s1 - s0 + shift(m.startQ + m.durQ);
   }
   return { notes, measureStarts, fermatas, duration: t };
 }

@@ -151,7 +151,7 @@ function systemPrepare(img, sys, X0, Y0, X1, Y1) {
   const starts = sys.staves.map((st, k) => {
     const h = staffHeader(M, W, H, st, sys, X0, Y0, at, M0);
     out.push({ kind: 'clef', staff: k, a: h.clef, b: 0, x: X0 + h.clefX, y: h.clefY, hdr: true, p: h.net, c4: h.clef === 'C' && Math.abs(h.clefY - st.top - (st.bottom - st.top) / 4) < (st.bottom - st.top) / 8 });
-    out.push({ kind: 'key', staff: k, a: h.key, x: X0 + h.clefX + 1, y: (st.top + st.bottom) / 2, hdr: true });
+    out.push({ kind: 'key', staff: k, a: h.key, raw: h.key, x: X0 + h.clefX + 1, y: (st.top + st.bottom) / 2, hdr: true });
     return h.end;
   });
 

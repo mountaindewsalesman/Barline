@@ -177,19 +177,52 @@ function decayNormalise(raw, n) {
   return out;
 }
 
+// The frames each note sounds in, with its amplitude: an attack that decays to a sustained level, then (with
+// SF_PEDAL > 0) a tail of that many seconds' decay after the written end, as a held pedal leaves notes ringing.
+function forNoteFrames(notes, n, fn) {
+  const tau = globalThis.SF_PEDAL ?? 0, tailW = globalThis.SF_PEDAL_W ?? 0.5;
+  for (const nt of notes) {
+    const a = Math.floor(nt.t * FPS), b = Math.max(a + 1, Math.ceil((nt.t + nt.dur) * FPS));
+    const w = nt.w ?? 1; // weight: below 1 for notes the recording does not seem to play (misread from a scan)
+    const amp = f => { const age = (f - a) / FPS; return w * (nt.onset === false ? 0.6 * Math.exp(-age) : Math.exp(-age * 1.2) * 0.7 + 0.3); };
+    for (let f = a; f < b && f < n; f++) fn(f, nt.pitch, amp(f));
+    if (tau > 0) { const end = amp(b - 1) * tailW, tl = Math.ceil(3 * tau * FPS); for (let f = b; f < b + tl && f < n; f++) fn(f, nt.pitch, end * Math.exp(-(f - b) / FPS / tau)); }
+  }
+}
+
+// Pitch-resolved features (one value per semitone, MIDI PITCH0..PITCH0+NPITCH-1): unlike chroma they keep the
+// register, which tells dense chromatic textures apart. Score side: notes with their harmonics; audio side: the
+// semitone spectrum. Both log-compressed per frame and L2-normalised.
+export const PITCH0 = 33, NPITCH = 72; // A1 .. G#7
+export function notesPitch(notes, duration) {
+  const n = Math.max(1, Math.ceil(duration * FPS) + 1), P = new Float32Array(n * NPITCH);
+  const harmonics = [[0, 1], [12, 0.5], [19, 0.33], [24, 0.25], [28, 0.2], [31, 0.15]];
+  forNoteFrames(notes, n, (f, pitch, amp) => { for (const [iv, w] of harmonics) { const k = pitch + iv - PITCH0; if (k >= 0 && k < NPITCH) P[f * NPITCH + k] += amp * w; } });
+  return normPitch(P, n, null);
+}
+export function audioPitch(bands, energy, n) {
+  const P = new Float32Array(n * NPITCH);
+  for (let f = 0; f < n; f++) for (let k = 0; k < NPITCH; k++) P[f * NPITCH + k] = bands[f * NBANDS + PITCH0 + k - BAND0];
+  return normPitch(P, n, energy);
+}
+function normPitch(P, n, energy) {
+  const ref = energy ? percentile(energy, 0.95) || 1 : 0, C = globalThis.SF_PITCH_COMP ?? 50;
+  for (let f = 0; f < n; f++) {
+    const c = P.subarray(f * NPITCH, f * NPITCH + NPITCH);
+    let mx = 0; for (let k = 0; k < NPITCH; k++) mx = Math.max(mx, c[k]);
+    if ((energy && energy[f] < ref * 0.01) || mx < 1e-9) { c.fill(1 / Math.sqrt(NPITCH)); continue; }
+    let s = 0; for (let k = 0; k < NPITCH; k++) { c[k] = Math.log1p(C * c[k] / mx); s += c[k] * c[k]; }
+    s = Math.sqrt(s) || 1; for (let k = 0; k < NPITCH; k++) c[k] /= s;
+  }
+  return P;
+}
+
 // Synthetic chroma from symbolic notes: [{t, dur, pitch, onset}] in seconds
 export function notesChroma(notes, duration) {
   const n = Math.max(1, Math.ceil(duration * FPS) + 1);
   const chroma = new Float32Array(n * 12);
   const harmonics = [[0, 1], [12, 0.5], [19, 0.33], [24, 0.25], [28, 0.2]];
-  for (const nt of notes) {
-    const a = Math.floor(nt.t * FPS), b = Math.max(a + 1, Math.ceil((nt.t + nt.dur) * FPS));
-    for (let f = a; f < b && f < n; f++) {
-      const age = (f - a) / FPS;
-      const amp = nt.onset === false ? 0.6 * Math.exp(-age) : Math.exp(-age * 1.2) * 0.7 + 0.3;
-      for (const [iv, w] of harmonics) chroma[f * 12 + (nt.pitch + iv) % 12] += amp * w;
-    }
-  }
+  forNoteFrames(notes, n, (f, pitch, amp) => { for (const [iv, w] of harmonics) chroma[f * 12 + (pitch + iv) % 12] += amp * w; });
   for (let f = 0; f < n; f++) {
     const c = chroma.subarray(f * 12, f * 12 + 12);
     let s = 0; for (let k = 0; k < 12; k++) s += c[k];
@@ -203,7 +236,7 @@ export function notesChroma(notes, duration) {
   for (const nt of notes) {
     if (nt.onset === false) continue;
     const f = Math.round(nt.t * FPS); if (f >= n) continue;
-    raw[f * 12 + nt.pitch % 12] += 1;
+    raw[f * 12 + nt.pitch % 12] += nt.w ?? 1;
   }
   for (let i = 0; i < raw.length; i++) raw[i] = Math.sqrt(raw[i]);
   return { chroma, n, onset: decayNormalise(raw, n) };

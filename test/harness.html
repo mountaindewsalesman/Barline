@@ -143,7 +143,7 @@ window.scanHeaderClefs = async (urls) => {
   const { bitmapSymbols } = await import('../js/bitmapnotes.js');
   const items = bitmapSymbols(pages, L.systems);
   if (globalThis.SF_CLEFNET_LOG) return globalThis.SF_CLEFNET_LOG;
-  return L.systems.map((s, si) => ({ si, page: s.page, m0: L.measures.findIndex(m => m.system === si), clefs: s.staves.map((_, k) => { const c = items.find(i => i.hdr && i.kind === 'clef' && i.si === si && i.staff === k); return c ? c.a : null; }), p: s.staves.map((_, k) => { const c = items.find(i => i.hdr && i.kind === 'clef' && i.si === si && i.staff === k); return c && c.p != null ? +c.p.toFixed(3) : null; }), mids: items.filter(i => i.mid && i.kind === 'clef' && i.si === si).map(i => [i.staff, i.a, Math.round(i.x)]) }));
+  return L.systems.map((s, si) => ({ si, page: s.page, m0: L.measures.findIndex(m => m.system === si), clefs: s.staves.map((_, k) => { const c = items.find(i => i.hdr && i.kind === 'clef' && i.si === si && i.staff === k); return c ? c.a : null; }), p: s.staves.map((_, k) => { const c = items.find(i => i.hdr && i.kind === 'clef' && i.si === si && i.staff === k); return c && c.p != null ? +c.p.toFixed(3) : null; }), mids: items.filter(i => i.mid && i.kind === 'clef' && i.si === si).map(i => [i.staff, i.a, Math.round(i.x)]), keys: s.staves.map((_, k) => { const c = items.find(i => i.hdr && i.kind === 'key' && i.si === si && i.staff === k); return c ? c.a : null; }), raw: s.staves.map((_, k) => { const c = items.find(i => i.hdr && i.kind === 'key' && i.si === si && i.staff === k); return c ? c.raw : null; }) }));
 };
 // debug picture of one system: cleaned ink in grey, found symbols in colour
 window.scanDebug = async (urls, si) => {

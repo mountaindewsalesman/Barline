@@ -35,6 +35,8 @@ function report(r, truth) {
   const b = await chromium.launch({ args: ['--autoplay-policy=no-user-gesture-required'] });
   const p = await b.newPage();
   p.on('console', m => { if (m.type() === 'error') console.error('[page]', m.text()); });
+  // G='{"SF_X":1,...}': globals for the aligner's tuning knobs
+  if (process.env.G) await p.addInitScript(`Object.assign(globalThis, ${process.env.G})`);
   if (process.env.OW) await p.addInitScript(`window.__ow = ${process.env.OW}`);
   if (process.env.SP) await p.addInitScript(`window.__sp = ${process.env.SP}`);
   if (process.env.FH) await p.addInitScript(`window.__fh = ${process.env.FH}`);
@@ -64,6 +66,7 @@ function report(r, truth) {
       const r = await p.evaluate(([a, u]) => runAlignScan(u, a), [`/assets/${args[0]}`, args.slice(2).map(a => `/assets/${a}`)]);
       console.log(`aligned ${r.events.length} measure events from notes found in the images (${r.nMeasures} measures, ${r.notes} notes) in ${(r.ms / 1000).toFixed(1)}s`);
       report(r, JSON.parse(fs.readFileSync(path.join(assets, args[1]))));
+      if (process.env.DUMP) fs.writeFileSync(process.env.DUMP, JSON.stringify(r.events));
     } else if (cmd === 'scanclefs') { // scanclefs <page images...>: header clefs per system
       console.log(JSON.stringify(await p.evaluate(u => scanHeaderClefs(u), args.map(a => `/assets/${a}`))));
     } else if (cmd === 'scandebug') { // scandebug <system index> <out.png> <page images...>
