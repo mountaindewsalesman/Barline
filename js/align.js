@@ -57,6 +57,11 @@ function downsample(feat, n, factor) {
 // holdPenalty (per score row, optional) replaces it for steps where only the audio advances
 // (the score holds still): lowered at fermatas, but only for the first `maxFreeHold` columns of a
 // hold, so a held chord cannot swallow a long stretch of similar-sounding music.
+// Holding the score's first or last frame is free for audio the score does not explain (cost at the cap), but
+// audio that sounds like that frame pays the usual step penalty: otherwise an ostinato or a repeated chord could
+// be shifted by whole beats for free, the skipped first beat matched to the open start.
+const openHold = (c, cap, pen) => globalThis.SF_OPEN_FREE ? 0 : pen * Math.max(0, 1 - c / cap);
+
 function dtw(cost, n, m, band, penalty = 0, holdPenalty = null, maxFreeHold = Infinity, openCap = Infinity) {
   const lo = new Int32Array(n), hi = new Int32Array(n), off = new Int32Array(n + 1);
   for (let i = 0; i < n; i++) { const [a, b] = band(i); lo[i] = Math.max(0, a); hi[i] = Math.min(m - 1, b); off[i + 1] = off[i] + (hi[i] - lo[i] + 1); }
@@ -74,7 +79,7 @@ function dtw(cost, n, m, band, penalty = 0, holdPenalty = null, maxFreeHold = In
       if (i > 0 && j > 0) { const p = at(i - 1, j - 1); if (p >= 0 && D[p] + 2 * c < best) { best = D[p] + 2 * c; dir = 0; } }
       let up = -1;
       if (i > 0) { const p = at(i - 1, j); if (p >= 0 && D[p] + c + pen < best) { best = D[p] + c + pen; dir = 1; up = p; } }
-      if (j > 0) { const p = idx - 1; if (j - 1 >= lo[i]) { const open = (i === 0 || i === n - 1) && openCap < Infinity, h = open ? 0 : run[p] < maxFreeHold ? hold : pen, ch = open ? Math.min(c, openCap) : c; if (D[p] + ch + h < best) { best = D[p] + ch + h; dir = 2; } } }
+      if (j > 0) { const p = idx - 1; if (j - 1 >= lo[i]) { const open = (i === 0 || i === n - 1) && openCap < Infinity, h = open ? openHold(c, openCap, pen) : run[p] < maxFreeHold ? hold : pen, ch = open ? Math.min(c, openCap) : c; if (D[p] + ch + h < best) { best = D[p] + ch + h; dir = 2; } } }
       D[idx] = best; P[idx] = dir; run[idx] = dir === 2 ? Math.min(65535, run[idx - 1] + 1) : dir === 1 ? run[up] : 0; // only a diagonal step ends a hold
     }
   }
@@ -248,7 +253,7 @@ export async function alignScoreToAudio(score, audioBuffer, onProgress = () => {
   // Pass 1 (loose tempo prior) only estimates the performer's local tempo. The score is re-timed by
   // that smoothed tempo curve, so that pass 2's tempo-steadiness penalty is relative to the actual
   // performance tempo rather than the written one (long accelerandi, slow sections, recitatives).
-  let pass = 0, path, S;
+  let pass = 0, path, S, X;
   for (const pen of TWO_PASS() ? [STEP_PEN() * 0.3, STEP_PEN()] : [STEP_PEN()]) {
     if (pass++ > 0) {
       const firstJ = rowStarts(path, S.n);
@@ -258,7 +263,8 @@ export async function alignScoreToAudio(score, audioBuffer, onProgress = () => {
       cur = warpPerformance(cur, t => interp(sm, t * FPS) / FPS);
     }
     S = notesChroma(cur.notes, cur.duration);
-    path = alignFeatures({ c: S.chroma, o: S.onset, p: globalThis.SF_PITCH_W ? notesPitch(cur.notes, cur.duration) : null }, S.n, Y, m, holdPenalties(cur, S.n, pen), pen);
+    X = { c: S.chroma, o: S.onset, p: globalThis.SF_PITCH_W ? notesPitch(cur.notes, cur.duration) : null };
+    path = alignFeatures(X, S.n, Y, m, holdPenalties(cur, S.n, pen), pen);
   }
   lap('dtwMs');
 

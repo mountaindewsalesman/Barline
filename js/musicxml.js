@@ -111,6 +111,7 @@ export function parseMusicXML(text) {
   const ornNotes = []; // notes an ornament adds: the upper note of a trill
   const tempoEvents = [];
   const fermatas = new Map(); // onsetQ -> durQ (longest), from notes and rests in any part
+  const accents = new Set();  // onsetQ of accented attacks (accent marks, sf/sfz/fz…), in any part
 
   // first pass: durations per measure (max over parts)
   const perPartMeasures = parts.map(p => kids(p, 'measure'));
@@ -182,6 +183,7 @@ export function parseMusicXML(text) {
             if (s.getAttribute('tempo')) tempoEvents.push({ q: M.startQ + pos, bpm: parseFloat(s.getAttribute('tempo')) });
             if (pi === 0) M.sounds.push(Object.fromEntries([...s.attributes].map(a => [a.name, a.value])));
           }
+          if (name === 'direction' && kids(el, 'direction-type').some(dt => accentDynamics(kid(dt, 'dynamics')))) accents.add(M.startQ + pos);
         } else if (name === 'note') {
           const p0 = kid(el, 'pitch');
           if (kid(el, 'grace')) {
@@ -203,6 +205,8 @@ export function parseMusicXML(text) {
             ornNotes.push({ onsetQ: M.startQ + pos, durQ: dur, pitch: Math.round(12 * (oct + 1) + STEP[up] + (amv ?? keyAlt(up)) + transpose), tied: false });
           }
           if (nots && kid(nots, 'fermata')) { const q0 = M.startQ + pos; fermatas.set(q0, Math.max(fermatas.get(q0) || 0, dur)); }
+          const art = nots && kid(nots, 'articulations');
+          if (p0 && (art && (kid(art, 'accent') || kid(art, 'strong-accent')) || nots && accentDynamics(kid(nots, 'dynamics')))) accents.add(M.startQ + pos);
           const p = kid(el, 'pitch');
           if (p && !kid(el, 'rest')) {
             const midi = 12 * (num(p, 'octave', 4) + 1) + STEP[kid(p, 'step').textContent.trim()] + num(p, 'alter', 0) + transpose;
@@ -234,8 +238,14 @@ export function parseMusicXML(text) {
   tempoEvents.sort((a, b) => a.q - b.q);
   const tempo = tempoEvents.length ? tempoEvents[0].bpm : 100;
   graces.sort((a, b) => a.onsetQ - b.onsetQ || a.idx - b.idx);
-  return finish({ measures, notes, graces, ornNotes, tempo, tempoMap: tempoEvents.length ? tempoEvents : [{ q: 0, bpm: tempo }], totalQ, source: 'musicxml',
+  return finish({ measures, notes, graces, ornNotes, accents: [...accents].sort((a, b) => a - b), tempo, tempoMap: tempoEvents.length ? tempoEvents : [{ q: 0, bpm: tempo }], totalQ, source: 'musicxml',
     fermatas: [...fermatas].map(([onsetQ, durQ]) => ({ onsetQ, durQ })).sort((a, b) => a.onsetQ - b.onsetQ) });
+}
+
+// sf, sfz, fz, rf, rfz, sffz, sfp, fp…: an accented attack (not a lasting dynamic level)
+const ACCENT_DYN = new Set(['sf', 'sfz', 'sffz', 'sfp', 'sfpp', 'sfzp', 'fz', 'rf', 'rfz', 'fp']);
+function accentDynamics(d) {
+  return !!d && [...d.children].some(c => ACCENT_DYN.has(c.localName) || c.localName === 'other-dynamics' && ACCENT_DYN.has(c.textContent.trim().toLowerCase()));
 }
 
 function finish(score) {
@@ -320,6 +330,7 @@ export function performanceFromScore(score) {
     r.get(k).notes.push(g);
   }
   const notes = [], measureStarts = [], fermatas = [];
+  const accented = new Set((score.accents || []).map(q => Math.round(q * 1e4)));
   let t = 0;
   for (const mi of score.playOrder) {
     const m = score.measures[mi];
@@ -342,7 +353,7 @@ export function performanceFromScore(score) {
     }
     for (const nt of byMeasure[mi]) {
       const a = at(nt.onsetQ), b = at(nt.onsetQ + nt.durQ - 1e-6);
-      notes.push({ t: a, dur: b - a, pitch: nt.pitch, onset: !nt.tied });
+      notes.push({ t: a, dur: b - a, pitch: nt.pitch, onset: !nt.tied, acc: !nt.tied && accented.has(Math.round(nt.onsetQ * 1e4)) });
     }
     t += s1 - s0 + shift(m.startQ + m.durQ);
   }
@@ -380,7 +391,7 @@ export function parseMIDI(buffer) {
         const hi = st & 0xf0, ch = st & 0x0f;
         const d1 = dv.getUint8(p++); const d2 = (hi === 0xc0 || hi === 0xd0) ? 0 : dv.getUint8(p++);
         if (ch === 9) continue; // drums carry no pitch information
-        if (hi === 0x90 && d2 > 0) events.push({ tick, type: 'on', pitch: d1, ch, tr });
+        if (hi === 0x90 && d2 > 0) events.push({ tick, type: 'on', pitch: d1, ch, tr, vel: d2 });
         else if (hi === 0x80 || (hi === 0x90 && d2 === 0)) events.push({ tick, type: 'off', pitch: d1, ch, tr });
       }
     }
@@ -391,8 +402,8 @@ export function parseMIDI(buffer) {
   const open = new Map(); const notes = []; const tempoMap = []; const tsEvents = [];
   for (const e of events) {
     const q = e.tick / ppq;
-    if (e.type === 'on') { const k = e.tr * 2048 + e.ch * 128 + e.pitch; if (!open.has(k)) open.set(k, []); open.get(k).push(q); }
-    else if (e.type === 'off') { const k = e.tr * 2048 + e.ch * 128 + e.pitch; const s = open.get(k); if (s && s.length) { const q0 = s.shift(); notes.push({ onsetQ: q0, durQ: Math.max(0.01, q - q0), pitch: e.pitch }); } }
+    if (e.type === 'on') { const k = e.tr * 2048 + e.ch * 128 + e.pitch; if (!open.has(k)) open.set(k, []); open.get(k).push([q, e.vel]); }
+    else if (e.type === 'off') { const k = e.tr * 2048 + e.ch * 128 + e.pitch; const s = open.get(k); if (s && s.length) { const [q0, vel] = s.shift(); notes.push({ onsetQ: q0, durQ: Math.max(0.01, q - q0), pitch: e.pitch, vel }); } }
     else if (e.type === 'tempo') tempoMap.push({ q, bpm: 60e6 / e.uspq });
     else if (e.type === 'ts') tsEvents.push({ q, len: e.num * 4 / e.den });
   }
@@ -408,5 +419,18 @@ export function parseMIDI(buffer) {
     q += len;
   }
   const tempo = tempoMap.length ? tempoMap[0].bpm : 120;
-  return finish({ measures, notes, tempo, tempoMap: tempoMap.length ? tempoMap : [{ q: 0, bpm: tempo }], totalQ, source: 'midi', noRepeats: true });
+  return finish({ measures, notes, accents: midiAccents(notes), tempo, tempoMap: tempoMap.length ? tempoMap : [{ q: 0, bpm: tempo }], totalQ, source: 'midi', noRepeats: true });
+}
+
+// onsets played clearly louder than the notes around them (within +-2 quarter notes): accents in a MIDI file
+function midiAccents(notes) {
+  const out = new Set();
+  for (let i = 0, a = 0, b = 0; i < notes.length; i++) {
+    const q = notes[i].onsetQ;
+    while (notes[a].onsetQ < q - 2) a++;
+    while (b < notes.length && notes[b].onsetQ <= q + 2) b++;
+    const v = notes.slice(a, b).map(n => n.vel).sort((x, y) => x - y), med = v[v.length >> 1];
+    if (notes[i].vel >= med + 15 && notes[i].vel >= med * 1.2) out.add(q);
+  }
+  return [...out].sort((x, y) => x - y);
 }

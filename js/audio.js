@@ -217,6 +217,10 @@ function normPitch(P, n, energy) {
   return P;
 }
 
+// weight of an accented attack in the score's onset features: in repeated chords and ostinati the accents are
+// often the only thing that tells one beat from the next
+const ACCENT = () => globalThis.SF_ACCENT ?? 2.5;
+
 // Synthetic chroma from symbolic notes: [{t, dur, pitch, onset}] in seconds
 export function notesChroma(notes, duration) {
   const n = Math.max(1, Math.ceil(duration * FPS) + 1);
@@ -236,7 +240,7 @@ export function notesChroma(notes, duration) {
   for (const nt of notes) {
     if (nt.onset === false) continue;
     const f = Math.round(nt.t * FPS); if (f >= n) continue;
-    raw[f * 12 + nt.pitch % 12] += nt.w ?? 1;
+    raw[f * 12 + nt.pitch % 12] += (nt.w ?? 1) * (nt.acc ? ACCENT() : 1);
   }
   for (let i = 0; i < raw.length; i++) raw[i] = Math.sqrt(raw[i]);
   return { chroma, n, onset: decayNormalise(raw, n) };
