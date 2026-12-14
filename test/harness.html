@@ -206,5 +206,17 @@ window.runLayoutTimed = async (urls) => {
   for (const p of pages) { const a = performance.now(); const an = analyzePage(p.canvas); per.push({ ms: performance.now() - a, systems: an.systems.length, staves: an.systems.reduce((x, s) => x + s.staves.length, 0), w: p.canvas.width, h: p.canvas.height }); }
   return { pages: pages.length, renderMs, per };
 };
+// barline candidates of one scanned page: per system, the runs found, the gaps they bridge and the votes
+window.scanLayoutDebug = async (urls, page) => {
+  const pages = await loadScoreFiles(await Promise.all(urls.map(fileFrom)));
+  const p = pages[page]; p.glyphs = []; p.segs = [];
+  const debug = [];
+  const an = analyzePage(p.canvas, { debug });
+  return { debug, systems: an.systems.map(s => s.barlines) };
+};
+window.scanBars = async (urls) => {
+  const { L } = await scanLayout(urls);
+  return { perSystem: L.systems.map((_, i) => L.measures.filter(m => m.system === i).length), bars: L.systems.map((_, i) => L.measures.filter(m => m.system === i).map(m => Math.round(m.x0))), pages: L.systems.map(s => s.page) };
+};
 window.ready = true;
 </script></body></html>

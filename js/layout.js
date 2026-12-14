@@ -447,8 +447,43 @@ export function analyzePage(canvas, opts = {}) {
       return false;
     };
     const bridges = runs.map(([xa, xe]) => sts.slice(1).map((_, g) => gapBridged(g, xa, xe)));
-    if (opts.debug) opts.debug.push({ y0, minCov, lean, runs, bridges, isBarCols: [...isBar.keys()].filter(x => isBar[x]).length });
-    return { x0, x1, y0, y1, sts, runs, bridges, cov, minCov };
+    // shape of a candidate inside the staves, row by row (staff-line rows skipped): the dark run through its
+    // middle. A barline is a straight stroke about a line thick; a time signature's "1" is thicker, an
+    // arpeggio's wavy line sways from side to side.
+    const shape = (xa, xe) => {
+      const xm = Math.round((xa + xe) / 2), lim = Math.round(space * 0.8), ws = [], cs = [];
+      let head = 0; // the longest stretch of rows (in spaces) with a notehead-wide blob on one side of the stroke
+      for (const st of sts) {
+        const lt = Math.max(1, Math.round(st.space * 0.12)), pts = [];
+        let wideFrom = null;
+        for (let y = Math.round(st.top) + lt + 1; y <= Math.round(st.bottom) - lt - 1; y++) {
+          if (st.lines && st.lines.some(ly => Math.abs(y - ly) <= lt)) continue;
+          let c = -1; for (let d = 0; d <= Math.max(2, lean) && c < 0; d++) { if (faint(xm + d, y)) c = xm + d; else if (faint(xm - d, y)) c = xm - d; }
+          if (c < 0) { wideFrom = null; continue; }
+          let a = c, b = c; while (c - a < lim && faint(a - 1, y)) a--; while (b - c < lim && faint(b + 1, y)) b++;
+          ws.push(b - a + 1); pts.push([y, (a + b) / 2]);
+          // a notehead sits on one side of its stem; a tie, slur or beam crossing a barline runs on both sides
+          if (Math.max(xm - a, b - xm) >= space * 0.7 && Math.min(xm - a, b - xm) <= space * 0.3) { if (wideFrom === null) wideFrom = y; head = Math.max(head, (y - wideFrom + 1) / space); } else wideFrom = null;
+        }
+        // sway: deviation of the row centres from a straight line through this staff
+        if (pts.length > 4) {
+          const n = pts.length, my = pts.reduce((q, p) => q + p[0], 0) / n, mx = pts.reduce((q, p) => q + p[1], 0) / n;
+          let sxy = 0, syy = 0; for (const [y, x] of pts) { sxy += (y - my) * (x - mx); syy += (y - my) ** 2; }
+          const k = syy ? sxy / syy : 0; for (const [y, x] of pts) cs.push(Math.abs(x - mx - k * (y - my)));
+        }
+      }
+      const med = v => { const q = [...v].sort((a, b) => a - b); return q.length ? q[q.length >> 1] : 0; };
+      return { width: med(ws) / space, sway: cs.length ? cs.reduce((a, b) => a + b, 0) / cs.length / space : 0, head };
+    };
+    // inside the system only (its opening and closing lines are handled below)
+    const shapes = runs.map(([xa, xe]) => shape(xa, xe));
+    if (!globalThis.SF_NO_BARSHAPE) for (let k = runs.length - 1; k >= 0; k--) {
+      const [xa, xe] = runs[k], q = shapes[k];
+      if (xa - x0 < space * 1.5 || x1 - xe < space * 1.6) continue;
+      if (q.width > 0.55 || q.sway > 0.075 || q.head >= 0.5) { runs.splice(k, 1); shapes.splice(k, 1); bridges.splice(k, 1); }
+    }
+    if (opts.debug) opts.debug.push({ y0, minCov, lean, runs, bridges, shapes: shapes.map(q => [+q.width.toFixed(2), +q.sway.toFixed(3), +q.head.toFixed(2)]), space, isBarCols: [...isBar.keys()].filter(x => isBar[x]).length });
+    return { x0, x1, y0, y1, sts, runs, bridges, cov, minCov, shape };
   });
   // Barline style is the same across a page: pool the votes of all systems with the same number of
   // staves (a system holding a single bar has only its closing barline to vote with).
@@ -466,7 +501,7 @@ export function analyzePage(canvas, opts = {}) {
     pre.forEach((r, k) => { const d = hd.y < r.y0 ? r.y0 - hd.y : hd.y > r.y1 ? hd.y - r.y1 : 0; if (d <= bd && hd.x > r.x0 - space && hd.x < r.x1 + space) { bd = d; best = k; } });
     if (best >= 0) ownHeads[best].push(hd);
   }
-  const result = pre.map(({ x0, x1, y0, y1, sts, runs, bridges, cov, minCov }, si) => {
+  const result = pre.map(({ x0, x1, y0, y1, sts, runs, bridges, cov, minCov, shape }, si) => {
     // with known noteheads, stems are rejected by the notehead test below instead (some programs draw
     // section double barlines staff by staff, without crossing the gaps)
     // (heads found in a scan's image, opts.approxHeads, are not exact enough for that: keep the image tests)
@@ -522,11 +557,14 @@ export function analyzePage(canvas, opts = {}) {
       };
       cands = cands.filter(c => !sysHeads.some(hd => !hd.rest && (Math.abs(c - hd.x) < space * 0.3 || Math.abs(c - hd.x - hd.w) < space * 0.3) && reaches(c, hd)));
     }
+    if (opts.debug && opts.debug[si]) Object.assign(opts.debug[si], { barred, cands: cands.map(Math.round) });
     const noteAfter = xa => ownHeads[si].some(hd => hd.x > xa && hd.x < x1);
+    // (a stack of time signature digits can fill the staff's height too, but is no thin straight line)
+    const straight = x => { if (!shape || globalThis.SF_NO_BARSHAPE) return true; const q = shape(x, x); return q.width <= 0.55 && q.sway <= 0.075; };
     // is there a line through every staff at the right end of the system (a closing or final barline)?
     const closedAtEnd = () => {
       for (let x = Math.max(0, Math.round(x1 - space * 1.5)); x <= Math.min(w - 1, Math.round(x1 + space * 0.5)); x++) {
-        if (sts.every(st => { const a = Math.round(st.top) + 1, b = Math.round(st.bottom) - 1; let n = 0; for (let y = a; y <= b; y++) n += faint(x, y) ? 1 : 0; return n >= (b - a + 1) * 0.97; })) return true;
+        if (sts.every(st => { const a = Math.round(st.top) + 1, b = Math.round(st.bottom) - 1; let n = 0; for (let y = a; y <= b; y++) n += faint(x, y) ? 1 : 0; return n >= (b - a + 1) * 0.97; }) && straight(x)) return true;
       }
       return false;
     };
@@ -544,8 +582,9 @@ export function analyzePage(canvas, opts = {}) {
     if (merged.length && x1 - merged[merged.length - 1] < space * 1.6) merged.pop();
     // A courtesy key or time signature at the end of a line follows the last barline, and the staff
     // lines run on past it with no closing barline. A short stretch after the last barline that is
-    // not closed by a barline is that courtesy signature, not a bar.
-    else if (!globalThis.SF_NOCOURTESY && merged.length && x1 - merged[merged.length - 1] < space * 9 && !closedAtEnd() && !(opts.heads && opts.heads.length && noteAfter(merged[merged.length - 1]))) merged.pop();
+    // not closed by a barline is that courtesy signature, not a bar. (Heads found in a scan's image can be
+    // that signature's digits or accidentals: only exact heads, from a PDF's music font, say otherwise.)
+    else if (!globalThis.SF_NOCOURTESY && merged.length && x1 - merged[merged.length - 1] < space * 9 && !closedAtEnd() && !(exactHeads && noteAfter(merged[merged.length - 1]))) merged.pop();
     // a start-repeat sign right after the clef and key signature is not the end of a bar: with known
     // noteheads, drop a first "barline" that has no note before it
     const noteIn = (a, b) => ownHeads[si].some(hd => hd.x > a && hd.x < b);

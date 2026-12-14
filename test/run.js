@@ -78,6 +78,10 @@ function report(r, truth) {
       const r = await p.evaluate(([s, a]) => runAlignPdf(s, a), [`/assets/${args[0]}`, `/assets/${args[1]}`]);
       console.log(`aligned ${r.events.length} measure events from the PDF's own notes (${r.nMeasures} measures, ${r.notes} notes) in ${(r.ms / 1000).toFixed(1)}s`);
       if (args[2]) report(r, JSON.parse(fs.readFileSync(path.join(assets, args[2]))));
+    } else if (cmd === 'layoutdebug') { // layoutdebug <page index> <page images...>
+      console.log(JSON.stringify(await p.evaluate(([pg, u]) => scanLayoutDebug(u, pg), [+args[0], args.slice(1).map(a => `/assets/${a}`)])));
+    } else if (cmd === 'scanbars') { // scanbars <page images...>: measures per system as read from the images
+      console.log(JSON.stringify(await p.evaluate(u => scanBars(u), args.map(a => `/assets/${a}`))));
     } else if (cmd === 'layout') {
       const r = await p.evaluate(u => runLayout(u), args.map(a => `/assets/${a}`));
       console.log(JSON.stringify(r));
