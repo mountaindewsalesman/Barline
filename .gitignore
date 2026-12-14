@@ -2,3 +2,4 @@ demo/
 node_modules/
 *.flac
 *.wav
+__pycache__/

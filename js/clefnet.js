@@ -21,17 +21,18 @@ export const CLASSES = [null, 'G', 'F', 'C'];
 
 const f32 = b64 => { const s = atob(b64), u = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i); return new Float32Array(u.buffer); };
 const i8 = b64 => { const s = atob(b64), a = new Int8Array(s.length); for (let i = 0; i < s.length; i++) a[i] = (s.charCodeAt(i) << 24) >> 24; return a; };
-let NET = null;
-function net() {
-  if (NET) return NET;
-  NET = {};
-  for (const [k, v] of Object.entries(WEIGHTS)) {
+// the layers, dequantised (also used by js/keynet.js)
+export function loadWeights(W) {
+  const N = {};
+  for (const [k, v] of Object.entries(W)) {
     const q = i8(v.q), sc = f32(v.s), o = v.shape[0], per = q.length / o, w = new Float32Array(q.length);
     for (let i = 0; i < o; i++) for (let j = 0; j < per; j++) w[i * per + j] = q[i * per + j] * sc[i];
-    NET[k] = { w, b: f32(v.b), shape: v.shape };
+    N[k] = { w, b: f32(v.b), shape: v.shape };
   }
-  return NET;
+  return N;
 }
+let NET = null;
+const net = () => NET || (NET = loadWeights(WEIGHTS));
 
 // overlap of the cells [c0 + i*f, c0 + (i+1)*f) with the pixels [p, p+1): per cell, its first pixel and weights
 function cellWeights(c0, n, f, size) {
@@ -45,7 +46,7 @@ function cellWeights(c0, n, f, size) {
 }
 
 // the net's input around page point (cx, cy) for staff space sp, from a binary image `bin` of w x h
-export function crop(bin, w, h, cx, cy, sp) {
+export function crop(bin, w, h, cx, cy, sp, ROWS = 60, COLS = 30) {
   const f = sp / PER_SPACE, out = new Float32Array(ROWS * COLS);
   const ry = cellWeights(cy - ROWS / 2 * f, ROWS, f, h), rx = cellWeights(cx - COLS / 2 * f, COLS, f, w);
   for (let i = 0; i < ROWS; i++) {
@@ -65,7 +66,7 @@ export function crop(bin, w, h, cx, cy, sp) {
 
 // 3x3 'same' convolution + ReLU + 2x2 max pool (floor), channels first. The input is copied into a zero border
 // so the inner loop has no bounds checks.
-function convPool(x, C, H, W, L) {
+export function convPool(x, C, H, W, L) {
   const O = L.shape[0], P = W + 2, pad = new Float32Array(C * (H + 2) * P);
   for (let i = 0; i < C; i++) for (let r = 0; r < H; r++) pad.set(x.subarray((i * H + r) * W, (i * H + r + 1) * W), (i * (H + 2) + r + 1) * P + 1);
   const y = new Float32Array(H * W), H2 = H >> 1, W2 = W >> 1, z = new Float32Array(O * H2 * W2), w = L.w;
@@ -92,7 +93,7 @@ function convPool(x, C, H, W, L) {
   return [z, H2, W2];
 }
 
-function dense(x, L, relu) {
+export function dense(x, L, relu) {
   const [O, I] = L.shape, y = new Float32Array(O);
   for (let o = 0; o < O; o++) { let s = L.b[o]; for (let i = 0; i < I; i++) s += L.w[o * I + i] * x[i]; y[o] = relu && s < 0 ? 0 : s; }
   return y;

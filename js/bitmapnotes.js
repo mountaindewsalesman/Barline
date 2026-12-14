@@ -11,6 +11,7 @@
 import { binarize } from './layout.js';
 import { scoreFromSymbols } from './pdfnotes.js';
 import { clefAt, crop } from './clefnet.js';
+import { keyAt } from './keynet.js';
 
 const DEBUG = () => globalThis.SF_BMP_DEBUG;
 
@@ -52,6 +53,7 @@ export function bitmapSymbols(pages, systems) {
 // The key signature is printed again at the start of every line and changes rarely. A line whose key differs
 // from the lines before and after it (which agree) was misread. At the first and last line, the other staves of
 // the same system decide. Per staff index, so transposing instruments keep their own key.
+const SURE = 0.95; // key net confidence above which a line's key is not voted over
 function voteKeys(items, systems) {
   const hdr = new Map(); // `${si}:${k}` -> key item
   for (const it of items) if (it.kind === 'key' && it.hdr) hdr.set(it.si + ':' + it.staff, it);
@@ -60,6 +62,14 @@ function voteKeys(items, systems) {
   systems.forEach((s, si) => {
     if (s.staves.length !== 2) return; // a grand staff (3 staves can be a transposing instrument with piano)
     const ks = s.staves.map((_, k) => hdr.get(si + ':' + k)).filter(Boolean);
+    // a key the net is sure of decides (unless both are sure, and differ)
+    const sure = ks.filter(x => x.p >= SURE);
+    if (ks.length === 2 && sure.length === 1) {
+      const o = ks.find(x => x !== sure[0]);
+      if (o.a === 0 || Math.sign(o.a) === Math.sign(sure[0].a)) o.a = sure[0].a; // (a transposing pair can differ)
+      return;
+    }
+    if (sure.length === 2) return;
     if (ks.length < 2 || !(ks.every(x => x.a > 0) || ks.every(x => x.a < 0))) return;
     const most = ks.reduce((b, x) => (Math.abs(x.a) > Math.abs(b.a) ? x : b)).a;
     for (const x of ks) x.a = most;
@@ -69,6 +79,7 @@ function voteKeys(items, systems) {
     const seq = systems.map((s, si) => hdr.get(si + ':' + k)).filter(Boolean);
     const was = seq.map(it => it.a);
     for (let i = 0; i < seq.length; i++) {
+      if (seq[i].p >= SURE) continue;
       const prev = was[i - 1], next = was[i + 1];
       if (prev !== undefined && next !== undefined) { if (was[i] !== prev && prev === next) seq[i].a = prev; continue; }
       const nb = prev ?? next, nb2 = i === 0 ? was[2] : was[i - 2];
@@ -151,7 +162,7 @@ function systemPrepare(img, sys, X0, Y0, X1, Y1) {
   const starts = sys.staves.map((st, k) => {
     const h = staffHeader(M, W, H, st, sys, X0, Y0, at, M0);
     out.push({ kind: 'clef', staff: k, a: h.clef, b: 0, x: X0 + h.clefX, y: h.clefY, hdr: true, p: h.net, c4: h.clef === 'C' && Math.abs(h.clefY - st.top - (st.bottom - st.top) / 4) < (st.bottom - st.top) / 8 });
-    out.push({ kind: 'key', staff: k, a: h.key, raw: h.key, x: X0 + h.clefX + 1, y: (st.top + st.bottom) / 2, hdr: true });
+    out.push({ kind: 'key', staff: k, a: h.key, raw: h.key, p: h.keyP, x: X0 + h.clefX + 1, y: (st.top + st.bottom) / 2, hdr: true });
     return h.end;
   });
 
@@ -359,7 +370,7 @@ function staffHeader(M, W, H, st, sys, X0, Y0, at, M0) {
   while (i < segs.length && ext(segs[i]).w < s * 0.4) i++; // further thin lines
   // the clef: the first symbol the net calls a clef with confidence, passing over symbols it is sure are none
   // (a brace or bracket, a bar number, a stray mark); where it is unsure, the shape rules below decide
-  let clef = 'G', clefX = sys.x0 - X0, clefY = (st.top + st.bottom) / 2, end = sys.x0, netP = null;
+  let clef = 'G', clefX = sys.x0 - X0, clefY = (st.top + st.bottom) / 2, end = sys.x0, netP = null, clefFound = false, clefEnd = 0;
   if (M0 && !globalThis.SF_NO_CLEFNET) {
     for (let j = i; j < segs.length && segs[j].x0 - (segs[i] || segs[j]).x0 < s * 6; j++) {
       const g = segs[j], wd = g.x1 - g.x0 + 1;
@@ -381,7 +392,7 @@ function staffHeader(M, W, H, st, sys, X0, Y0, at, M0) {
     else clef = e.a < top - s * 0.3 ? 'G' : 'F';
     // a C clef is centred on its line: alto (middle line) or tenor (fourth line) and others
     if (clef === 'C' && e.h > s * 3 && e.h < s * 5) clefY = Y0 + (e.a + e.b) / 2;
-    end = g.x1 + X0; i++;
+    end = g.x1 + X0; i++; clefFound = true; clefEnd = g.x1;
   }
   // key signature: accidentals of one kind after the clef, each one piece of ink (they can overlap in x),
   // 1.6 to 3.6 spaces tall: 2 vertical strokes = sharp, 1 stroke with the bowl at its foot = flat
@@ -409,13 +420,25 @@ function staffHeader(M, W, H, st, sys, X0, Y0, at, M0) {
       end = kx0 + right + X0;
     }
   }
+  // the key net reads the whole stretch after the clef at once, which survives what breaks the rules above
+  // (a flat whose stem was lost with the staff lines, accidentals touching each other or the clef). Where it is
+  // sure, it decides; where it counts more accidentals than the rules found, the header reaches further.
+  let keyP = null;
+  if (M0 && !globalThis.SF_NO_KEYNET && clefFound) {
+    const r = keyAt(M0, W, H, clefX, st.top - Y0, st.bottom - Y0);
+    keyP = r.p;
+    if (r.p >= (globalThis.SF_KEYNET_P ?? 0.6) && r.key !== key * kind) {
+      if (Math.abs(r.key) > key) end = Math.max(end, clefEnd + X0 + s * (0.4 + 1.05 * Math.abs(r.key)));
+      key = Math.abs(r.key); kind = Math.sign(r.key);
+    }
+  }
   // time signature: one symbol column spanning the staff right after
   i = segs.findIndex(g => g.x0 + X0 > end);
   if (i >= 0) {
     const g = segs[i], e = ext(g);
     if (g.x0 + X0 - end < s * 2.5 && e.h > s * 3.2 && e.h < s * 4.8 && e.a > top - s * 0.6) end = g.x1 + X0;
   }
-  return { clef, clefX, clefY, key: key * kind || 0, end: end + s * 0.3, net: netP && netP.p };
+  return { clef, clefX, clefY, key: key * kind || 0, keyP, end: end + s * 0.3, net: netP && netP.p };
 }
 
 // ---------------------------------------------------------------- clef changes and accidentals

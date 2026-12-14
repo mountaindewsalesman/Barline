@@ -100,10 +100,22 @@ The aligner needs the notes. In order of preference:
   on one publisher's clef shapes. A font left out of training was read 99.9% right. On a Sibelius orchestral page and
   a real 1900s engraved scan (Scriabin), it fixed every clef the shape rules got wrong (bassoon, timpani and double
   bass lines, and treble clefs read as C). See `test/clefnet/` to retrain it.
-  Key signatures are checked twice. On the page, a line whose key differs from the lines around it, or from the
-  other staves of a piano system, is taken as misread. After the first alignment, each run of lines is checked
-  against the recording: a short run read differently from its neighbours takes their key when that sounds better,
-  and any run takes another key when that sounds clearly better; the alignment is then run again.
+  Key signatures are read by a second small net (`js/keynet.js`, about 40k weights). It looks at the clef and the 16
+  staff spaces after it at once and names the key (7 flats to 7 sharps). Shape rules alone lost accidentals that
+  touch each other, or flats whose stems went with the staff lines, and read 5 flats as 3 and 6 sharps as 4. On 14
+  test scans the net reads 1858 of 1860 staff lines right (the rules: 1423); the pitches read right rose on the
+  dense pieces (Scriabin op. 8/11 .58→.80, Debussy *Reflets* .59→.68). Trained on synthetic staff starts only
+  (seven fonts, held-out font 97%); see `test/keynet/`. Where the net is unsure, the rules decide.
+  Key signatures are then checked twice. On the page, a line whose key differs from the lines around it, or from the
+  other staves of a piano system, is taken as misread (a key the net is sure of is not outvoted). After the first
+  alignment, each run of lines the net is not sure of is checked against the recording: a short run read differently
+  from its neighbours takes their key when that sounds better, and any run takes another key when that sounds
+  clearly better; the alignment is then run again.
+  Barlines found in a scan must be thin straight strokes: a time signature's "1", an arpeggio's wavy line, or a stem
+  lined up with a stem in the other staff (it has a notehead at one end) is not taken for one, and a courtesy time
+  signature at a line's end is not a bar. On 14 test scans the bars found match the score on 13 (one differs by one
+  bar, as in the PDF); before, extra bars on Islamey, Scriabin's Sonata 5 and Schumann's Toccata shifted every later
+  bar.
   The page view labels each staff with its clef and key (blue: read from the page, purple ♪: corrected from the audio,
   orange ✎: set by hand). Click a label to set the clef, key or transposition yourself, for one line or for all
   following ones, then auto-align again.
@@ -145,6 +157,7 @@ It is optional: Barline reads notes from PDFs and scans itself, and full OMR onl
 | `js/pdfnotes.js` | reads notes from the music-font glyphs of notation-software PDFs |
 | `js/bitmapnotes.js` | reads notes from scanned pages (staff-line removal, noteheads, clefs, keys, accidentals, repeats) |
 | `js/clefnet.js` | small neural net that recognises clefs on scanned pages (weights inline, plain-JS inference) |
+| `js/keynet.js` | small neural net that reads key signatures on scanned pages (layers shared with `clefnet.js`) |
 | `js/scancheck.js` | checks notes read from the pages against the recording: transpositions, key signatures, doubtful clefs |
 | `js/musicxml.js` | MusicXML / .mxl / MIDI parsing, repeat + volta + D.C./D.S. unfolding, tempo map |
 | `js/audio.js` | decoding, waveform, chroma and decaying onset features (audio and score side) |

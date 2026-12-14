@@ -95,7 +95,9 @@ export function checkWithAudio({ pages, systems, measures, events, chroma, bands
       return runs;
     };
     const set = v => it => (it.kind === 'key' && it.staff === k ? { ...it, a: v } : null);
-    const usable = r => !r.sis.some(si => fixed(si, k, 'key')) && r.sis.reduce((n, si) => n + headCount(si, k), 0) >= 6;
+    // lines whose key the key net read with high confidence are kept: the audio only judges the others
+    const sure = r => r.sis.every(si => { const it = hdrOf(si, k, 'key'); return it && it.p != null && it.p >= (globalThis.SF_KEY_SURE ?? 0.95) && it.a === it.raw; });
+    const usable = r => !r.sis.some(si => fixed(si, k, 'key')) && r.sis.reduce((n, si) => n + headCount(si, k), 0) >= 6 && !sure(r);
     const change = (r, v) => { for (const si of r.sis) now.set(si, v); };
     // 1. a short run (up to 8 lines) whose key differs from the lines on both sides (or the one side, at the start
     //    or end), which agree: most likely misread. Take the neighbours' key unless the audio prefers the run's own
