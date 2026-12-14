@@ -246,40 +246,55 @@ export function analyzePage(canvas, opts = {}) {
   const faint = (x, y) => lum[y * w + x] < 215 || (x + 1 < w && lum[y * w + x + 1] < 215);
 
   // 1. Staff-line rows: rows containing long horizontal black runs.
-  const rowLong = new Float32Array(h);
-  for (let y = 0; y < h; y++) {
-    let run = 0, total = 0, gap = 0;
-    const row = y * w;
-    for (let x = 0; x < w; x++) {
-      if (bin[row + x]) { run++; gap = 0; }
-      else if (run > 0 && gap < 2) { gap++; } // tolerate tiny breaks
-      else { if (run > w * 0.04) total += run; run = 0; gap = 0; }
+  // loose: a row also counts ink in the rows just above and below it, so a line that runs at a slight slant
+  // (a bowed scan) and steps from one pixel row to the next still reads as one long run
+  const longRows = loose => {
+    const r = new Float32Array(h);
+    for (let y = 0; y < h; y++) {
+      let run = 0, total = 0, gap = 0;
+      const row = y * w, up = loose && y > 0 ? row - w : row, dn = loose && y + 1 < h ? row + w : row;
+      for (let x = 0; x < w; x++) {
+        if (bin[row + x] || bin[up + x] || bin[dn + x]) { run++; gap = 0; }
+        else if (run > 0 && gap < 2) { gap++; } // tolerate tiny breaks
+        else { if (run > w * 0.04) total += run; run = 0; gap = 0; }
+      }
+      if (run > w * 0.04) total += run;
+      r[y] = total;
     }
-    if (run > w * 0.04) total += run;
-    rowLong[y] = total;
-  }
+    return r;
+  };
+  const rowLong = longRows(false);
   const maxRow = Math.max(...rowLong);
   const rowThr = Math.max(w * 0.15, maxRow * 0.35);
-  const lines = [], bands = []; // {y (center), y0, y1}
-  for (let y = 0; y < h; y++) {
-    if (rowLong[y] >= rowThr) {
-      let y1 = y; while (y1 + 1 < h && rowLong[y1 + 1] >= rowThr) y1++;
-      let len = 0; for (let k = y; k <= y1; k++) len = Math.max(len, rowLong[k]);
-      if (y1 - y < 12) lines.push({ y: (y + y1) / 2, y0: y, y1, len });
-      else bands.push({ y0: y, y1, len }); // a long beam or hairpin lying on staff lines
-      y = y1;
+  const findLines = (rl, lines, bands) => {
+    for (let y = 0; y < h; y++) {
+      if (rl[y] >= rowThr) {
+        let y1 = y; while (y1 + 1 < h && rl[y1 + 1] >= rowThr) y1++;
+        let len = 0; for (let k = y; k <= y1; k++) len = Math.max(len, rl[k]);
+        if (y1 - y < 12) lines.push({ y: (y + y1) / 2, y0: y, y1, len });
+        else if (bands) bands.push({ y0: y, y1, len }); // a long beam or hairpin lying on staff lines
+        y = y1;
+      }
     }
-  }
+  };
+  const lines = [], bands = []; // {y (center), y0, y1}
+  findLines(rowLong, lines, bands);
+  // slanted lines found only by the loose test are added where no line was found; they rank below every
+  // line found the strict way (len 0) when a staff's five lines are chosen, so a slanted beam next to a
+  // staff cannot displace one of its lines
+  { const lz = []; findLines(longRows(true), lz, null);
+    for (const l of lz) if (!lines.some(m => Math.abs(m.y - l.y) < 4) && l.y1 - l.y0 < 8) lines.push({ ...l, len: 0, loose: true });
+    lines.sort((a, b) => a.y - b.y); }
 
   // 2. Group lines into 5-line staves with consistent spacing.
   // The dominant gap between consecutive line rows is the staff space; spurious long lines
   // (hairpins, beams, slurs over the staff) are skipped by looking for lines at multiples of it.
-  const gaps = [];
-  for (let k = 1; k < lines.length; k++) { const d = lines[k].y - lines[k - 1].y; if (d > 3 && d < h / 20) gaps.push(Math.round(d)); }
+  const gaps = [], strict = lines.filter(l => !l.loose);
+  for (let k = 1; k < strict.length; k++) { const d = strict[k].y - strict[k - 1].y; if (d > 3 && d < h / 20) gaps.push(Math.round(d)); }
   const hist = new Map(); for (const g of gaps) for (const v of [g - 1, g, g + 1]) hist.set(v, (hist.get(v) || 0) + (v === g ? 2 : 1));
   let sp0 = 0, bestC = 0; for (const [v, c] of hist) if (c > bestC) { bestC = c; sp0 = v; }
   // refine to a fraction of a pixel: lines are predicted up to four spaces from a staff's first line
-  { const near = gaps.filter(g => Math.abs(g - sp0) <= 1); if (near.length) { const fl = lines.slice(1).map((l, k) => l.y - lines[k].y).filter(d => Math.abs(d - sp0) <= 1.5); if (fl.length) sp0 = fl.reduce((a, b) => a + b, 0) / fl.length; } }
+  { const near = gaps.filter(g => Math.abs(g - sp0) <= 1); if (near.length) { const fl = strict.slice(1).map((l, k) => l.y - strict[k].y).filter(d => Math.abs(d - sp0) <= 1.5); if (fl.length) sp0 = fl.reduce((a, b) => a + b, 0) / fl.length; } }
   // Lines under a long beam merge with it into one thick band; continue the spacing of the nearest
   // real line above or below into the band so the staff keeps its five lines.
   if (sp0 > 0 && bands.length) {
@@ -357,7 +372,24 @@ export function analyzePage(canvas, opts = {}) {
         a = -1;
       }
     }
-    st.x0 = bestA; st.x1 = bestB;
+    // Pages curve near the binding and scans bow: past the core run the lines can drift further than the
+    // tolerance. Follow them outwards column by column, letting the expected line positions move by up to a
+    // pixel per column (to where the five lines are darkest), across gaps of up to a staff space.
+    const tolF = Math.max(1, Math.round(st.space * 0.2));
+    const ink = (xx, d) => { let c = 0; for (const ly of st.lines) { const y = Math.round(ly + d); if ((y >= 1 && y < h - 1) && (B(xx, y) || B(xx, y - 1) || B(xx, y + 1))) c++; } return c; };
+    const follow = (x, step) => {
+      // lock on where the lines are at the end of the core run, then track them
+      let dy = 0, bc = -1, last = x;
+      for (let d = -tolF; d <= tolF; d++) { const c = ink(x, d) * 10 - Math.abs(d); if (c > bc) { bc = c; dy = d; } }
+      for (let xx = x + step; xx >= 0 && xx < w && Math.abs(xx - last) <= space; xx += step) {
+        let best = dy; bc = -1;
+        for (const d of [dy, dy - 1, dy + 1]) { const c = ink(xx, d); if (c > bc) { bc = c; best = d; } }
+        if (bc >= 4 && Math.abs(best) <= space) { dy = best; last = xx; }
+      }
+      return last;
+    };
+    st.x0 = bestB > bestA ? Math.min(bestA, follow(bestA, -1)) : bestA;
+    st.x1 = bestB > bestA ? Math.max(bestB, follow(bestB, 1)) : bestB;
   }
 
   // 4. Group staves into systems: staves joined by a vertical line near their left edge.
@@ -409,10 +441,11 @@ export function analyzePage(canvas, opts = {}) {
     for (let x = Math.max(0, x0 - Math.round(space)); x <= x0 + Math.round(space * 0.5); x++) ref = Math.max(ref, Math.min(...cov.map(c => c[x])));
     const minCov = globalThis.SF_BAR_COV ?? (ref >= 0.8 ? Math.max(0.8, Math.min(0.95, ref - 0.07)) : 0.95);
     for (let x = x0; x <= x1; x++) {
-      let ok = true;
+      // in a system of three or more staves one staff may show a print break (the rest must be whole)
+      let ok = true, weak = sts.length >= 3 ? 1 : 0;
       for (const c of cov) {
         let m = 0; for (let d = -lean; d <= lean; d++) if (x + d >= x0 && x + d <= x1) m = Math.max(m, c[x + d]);
-        if (m < minCov) { ok = false; break; }
+        if (m < minCov && !(m >= 0.6 && weak-- > 0)) { ok = false; break; }
       }
       if (ok && cov.length) { // the column itself must be part of the line in at least one staff
         let m = 0; for (const c of cov) m = Math.max(m, c[x]); if (m < minCov) ok = false;
@@ -430,7 +463,8 @@ export function analyzePage(canvas, opts = {}) {
     for (let x = x0; x <= x1; x++) {
       if (!isBar[x]) continue;
       let e = x; while (e + 1 <= x1 && isBar[e + 1]) e++;
-      if (e - x + 1 <= space * 0.8) runs.push([x, e]);
+      // a thick or a double/repeat barline is wider: allowed where it can be checked through the gaps between staves
+      if (e - x + 1 <= space * (sts.length >= 2 ? 2 : 0.8)) runs.push([x, e]);
       x = e;
     }
     // Barlines run unbroken through the gaps between the staves they join (the whole grand staff,
@@ -480,7 +514,21 @@ export function analyzePage(canvas, opts = {}) {
     if (!globalThis.SF_NO_BARSHAPE) for (let k = runs.length - 1; k >= 0; k--) {
       const [xa, xe] = runs[k], q = shapes[k];
       if (xa - x0 < space * 1.5 || x1 - xe < space * 1.6) continue;
-      if (q.width > 0.55 || q.sway > 0.075 || q.head >= 0.5) { runs.splice(k, 1); shapes.splice(k, 1); bridges.splice(k, 1); }
+      let bad = q.width > 0.55 || q.sway > 0.075 || q.head >= 0.5;
+      if (xe - xa + 1 > space * 0.8) {
+        // a double, thick or repeat barline: one or two strokes, each straight, the thick one up to 0.8 space wide
+        const strokes = [];
+        for (let x = xa; x <= xe; x++) {
+          if (Math.min(...cov.map(c => c[x])) < minCov * 0.85) continue;
+          let e = x; while (e + 1 <= xe && Math.min(...cov.map(c => c[e + 1])) >= minCov * 0.85) e++;
+          strokes.push([x, e]); x = e;
+        }
+        // (anti-aliasing joins the strokes, so they are measured together, centred on the pair)
+        const r = strokes.length && strokes.length <= 2 ? shape(strokes[0][0], strokes[strokes.length - 1][1]) : null;
+        const span = r && strokes[strokes.length - 1][1] - strokes[0][0] + 1;
+        bad = !r || span > space * 1.3 || r.width > span / space + 0.3 || r.sway > 0.075 || r.head >= 0.5;
+      }
+      if (bad) { runs.splice(k, 1); shapes.splice(k, 1); bridges.splice(k, 1); }
     }
     if (opts.debug) opts.debug.push({ y0, minCov, lean, runs, bridges, shapes: shapes.map(q => [+q.width.toFixed(2), +q.sway.toFixed(3), +q.head.toFixed(2)]), space, isBarCols: [...isBar.keys()].filter(x => isBar[x]).length });
     return { x0, x1, y0, y1, sts, runs, bridges, cov, minCov, shape };
